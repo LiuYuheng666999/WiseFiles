@@ -1,0 +1,7 @@
+PySide6_Essentials==6.12.1
+PySide6_Addons==6.12.1
+PySide6_Pdf==6.12.1.140
+watchdog==6.0.0
+Send2Trash[nativelib]==1.8.3
+Pillow==12.3.0
+regex==2026.11.30
