@@ -12,11 +12,12 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QDrag, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QFileSystemModel, QHBoxLayout, QLabel, QLineEdit,
-    QListView, QMenu, QScrollArea, QStackedWidget, QTabWidget, QToolButton,
-    QTreeView, QVBoxLayout, QWidget,
+    QListView, QMenu, QScrollArea, QSizePolicy, QStackedWidget, QStyledItemDelegate, QTabWidget, QToolButton,
+    QStyleOptionViewItem, QTreeView, QVBoxLayout, QWidget,
 )
 
 from .disk import FILE_CATEGORIES, category_for
+from .glass_ui import glass_file_icon, glass_icon
 
 
 def _normalized(path: str | os.PathLike[str]) -> Path:
@@ -83,6 +84,27 @@ class _Filter(QSortFilterProxyModel):
         if left.column() == 3:
             return (a.lastModified().toMSecsSinceEpoch(), a_name) < (b.lastModified().toMSecsSinceEpoch(), b_name)
         return a_name < b_name
+
+
+class _FileIconDelegate(QStyledItemDelegate):
+    def initStyleOption(self, option, index):  # noqa: N802
+        super().initStyleOption(option, index)
+        if index.column() != 0:
+            return
+        proxy = index.model()
+        info = proxy.sourceModel().fileInfo(proxy.mapToSource(index))
+        suffix = info.suffix().casefold()
+        if info.isDir():
+            kind = "folder"
+        elif suffix == "pdf":
+            kind = "pdf"
+        elif suffix in {"xls", "xlsx", "ods", "csv"}:
+            kind = "sheet"
+        else:
+            kind = category_for(info.fileName())
+        option.icon = glass_file_icon(kind, info.isSymLink() or suffix == "lnk")
+        option.decorationSize = self.parent().iconSize()
+        option.features |= QStyleOptionViewItem.ViewItemFeature.HasDecoration
 
 
 class _ViewInputs:
@@ -208,16 +230,21 @@ class _Tab(QWidget):
         self.proxy.sort(0)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 4, 0, 0)
-        root.setSpacing(4)
+        root.setSpacing(5)
 
         nav = QHBoxLayout()
         self.back_button = _tool("‹", "后退", lambda: self.history_step(-1), self)
         self.forward_button = _tool("›", "前进", lambda: self.history_step(1), self)
         self.up_button = _tool("↑", "上一级", self.up, self)
+        for control, symbol in ((self.back_button, "back"), (self.forward_button, "forward"), (self.up_button, "up")):
+            control.setIcon(glass_icon(symbol))
+            control.setObjectName("glassIconButton")
+            control.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.drives_button = _tool("磁盘 ▾", "本机磁盘", self.show_drives, self)
         for button in (self.back_button, self.forward_button, self.up_button, self.drives_button):
             nav.addWidget(button)
         self.address = QLineEdit(self)
+        self.address.setObjectName("glassAddress")
         self.address.setAccessibleName("文件夹地址")
         self.address.setPlaceholderText(r"输入路径或网络地址，如 \\server\share")
         self.address.returnPressed.connect(self.from_address)
@@ -226,6 +253,7 @@ class _Tab(QWidget):
         root.addLayout(nav)
 
         self.crumb_scroll = QScrollArea(self)
+        self.crumb_scroll.setObjectName("glassBreadcrumbs")
         self.crumb_scroll.setWidgetResizable(True)
         self.crumb_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         self.crumb_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -233,15 +261,25 @@ class _Tab(QWidget):
         self.crumb_scroll.setFixedHeight(self.address.sizeHint().height() + self.crumb_scroll.horizontalScrollBar().sizeHint().height() + 4)
         self.crumb_widget = QWidget(self.crumb_scroll)
         self.crumbs = QHBoxLayout(self.crumb_widget)
+        self.crumb_widget.setObjectName("glassCrumbContent")
         self.crumbs.setContentsMargins(0, 0, 0, 0)
         self.crumbs.setSpacing(2)
         self.crumb_scroll.setWidget(self.crumb_widget)
         root.addWidget(self.crumb_scroll)
 
+        self.folder_title = QLabel(path.name or str(path), self)
+        self.folder_title.setObjectName("glassFolderTitle")
+        self.folder_title.setTextFormat(Qt.TextFormat.PlainText)
+        self.folder_title.setToolTip(str(path))
+        self.folder_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        root.addWidget(self.folder_title)
+
         filters = QHBoxLayout()
         self.pattern = QLineEdit(self)
+        self.pattern.setObjectName("glassFilter")
         self.pattern.setAccessibleName("筛选当前文件夹")
         self.pattern.setPlaceholderText("筛选名称或 *.扩展名")
+        self.pattern.addAction(glass_icon("search"), QLineEdit.ActionPosition.LeadingPosition)
         self.pattern.setClearButtonEnabled(True)
         self.pattern.textChanged.connect(self.update_filter)
         self.pattern.installEventFilter(self)
@@ -264,17 +302,28 @@ class _Tab(QWidget):
                 item.triggered.connect(lambda _checked=False, col=column, direction=order:
                                        self.tree.sortByColumn(col, direction))
         sort.setMenu(sorting)
-        self.mode = _tool("网格", "切换网格与详细列表", self.change_view, self)
+        self.list_mode = _tool("", "列表视图", self.show_list, self)
+        self.mode = _tool("", "网格视图", self.change_view, self)
+        for control, symbol in ((self.list_mode, "list"), (self.mode, "grid")):
+            control.setObjectName("glassIconButton")
+            control.setIcon(glass_icon(symbol))
+            control.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.list_mode.setCheckable(True)
+        self.list_mode.setChecked(True)
         self.mode.setCheckable(True)
         filters.addWidget(self.pattern, 1)
         filters.addWidget(self.kind)
         filters.addWidget(self.group)
         filters.addWidget(sort)
+        filters.addWidget(self.list_mode)
         filters.addWidget(self.mode)
         root.addLayout(filters)
 
         self.views = QStackedWidget(self)
         self.tree = _Tree(self)
+        self.tree.setObjectName("glassFiles")
+        self.tree.setItemDelegate(_FileIconDelegate(self.tree))
+        self.tree.setIconSize(QSize(21, 21))
         self.tree._setup(self)
         self.tree.setRootIsDecorated(False)
         self.tree.setItemsExpandable(False)
@@ -288,6 +337,7 @@ class _Tab(QWidget):
         self.tree.setColumnWidth(1, 75)
         self.tree.setColumnWidth(2, 90)
         self.grid = _Grid(self)
+        self.grid.setItemDelegate(_FileIconDelegate(self.grid))
         self.grid._setup(self)
         self.grid.setModel(self.proxy)
         self.grid.setModelColumn(0)
@@ -320,9 +370,14 @@ class _Tab(QWidget):
             self.pane.focused.emit(self.pane)
         return super().eventFilter(watched, event)
 
+    def show_list(self):
+        self.mode.setChecked(False)
+        self.change_view()
+
     def change_view(self):
-        self.views.setCurrentIndex(int(self.mode.isChecked()))
-        self.mode.setText("列表" if self.mode.isChecked() else "网格")
+        grid = self.mode.isChecked()
+        self.views.setCurrentIndex(int(grid))
+        self.list_mode.setChecked(not grid)
         self.views.currentWidget().setFocus()
         self.selection_changed()
 
@@ -362,6 +417,8 @@ class _Tab(QWidget):
         self.note.hide()
         self.views.setEnabled(True)
         self.address.setText(str(path))
+        self.folder_title.setText(path.name or str(path))
+        self.folder_title.setToolTip(str(path))
         self.selection.clear()
         self.update_filter()
         view_root = self.proxy.mapFromSource(source)
@@ -409,10 +466,17 @@ class _Tab(QWidget):
             self.goto(self.current_path.parent)
 
     def history_step(self, direction: int):
+        if direction not in (-1, 1):
+            return
         pending = self.position + direction
-        if 0 <= pending < len(self.history) and self._show_path(self.history[pending], emit=False):
-            self.position = pending
-            self.pane._tab_changed()
+        # An offline or renamed folder must not block the rest of the history.
+        # Keep the entry so a reconnected volume can still be reached later.
+        while 0 <= pending < len(self.history):
+            if self._show_path(self.history[pending], emit=False):
+                self.position = pending
+                self.pane._tab_changed()
+                return
+            pending += direction
 
     def update_buttons(self):
         self.back_button.setEnabled(self.position > 0)
@@ -428,8 +492,13 @@ class _Tab(QWidget):
                 widget.deleteLater()
         pieces = [*reversed(path.parents), path]
         for ancestor in pieces:
+            if self.crumbs.count():
+                divider = QLabel("›", self.crumb_widget)
+                divider.setProperty("glassSupporting", True)
+                self.crumbs.addWidget(divider)
             button = _tool(ancestor.name or str(ancestor), str(ancestor),
                            lambda _checked=False, p=ancestor: self.goto(p), self.crumb_widget)
+            button.setObjectName("glassCrumb")
             button.setAutoRaise(True)
             self.crumbs.addWidget(button)
         self.crumbs.addStretch(1)

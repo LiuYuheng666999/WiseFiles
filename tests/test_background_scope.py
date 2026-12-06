@@ -1,6 +1,7 @@
 """No production disks or private directories are scanned by these tests."""
 import json
 from pathlib import Path
+import sqlite3
 from threading import Event
 import time
 
@@ -122,8 +123,14 @@ def test_panel_defaults_and_three_scope_modes(tmp_path, monkeypatch):
         panel.enable.setChecked(True)
 
         def visible_files():
-            groups, rows = background.overview(panel.database, panel.scopes, group="文档",
-                                                excludes=panel.exclusions())
+            try:
+                _, rows = background.overview(panel.database, panel.scopes, group="文档",
+                                               excludes=panel.exclusions())
+            except sqlite3.OperationalError as exc:
+                # The worker creates the database file before initializing its tables.
+                if str(exc) != "no such table: entries":
+                    raise
+                return set()
             return {Path(row["path"]).parent for row in rows}
 
         assert wait(lambda: visible_files() == {*fixed, external})

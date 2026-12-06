@@ -2,9 +2,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
-import itertools
 import heapq
 import os
 from pathlib import Path
@@ -15,6 +14,7 @@ import tempfile
 import time
 
 from .hash_cache import HashCache, change_marker, key_for
+from .work_pause import WorkPause
 
 _TYPES = {
     "文档": "pdf doc docx odt xls xlsx ods ppt pptx odp txt rtf md csv",
@@ -57,6 +57,7 @@ class File:
     path: str
     size: int
     modified: float
+    identity_known: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +68,12 @@ class DuplicateGroup:
     keep: str
     duplicate_count: int
     apparent_extra_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class DirectoryMap:
+    path: str
+    entries: tuple[File, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +97,7 @@ class DiskReport:
     treemap: list[File]
     skipped_count: int
     errors: list[str]
+    directory_maps: dict[str, tuple[File, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +115,7 @@ class DuplicateReport:
     hash_reused: int = 0
     hash_read: int = 0
     joint: bool = False
+    min_size: int = 0
 
 
 class _Issues:
@@ -121,6 +130,8 @@ class _Issues:
 
 
 def _cancelled(cancel):
+    if isinstance(cancel, WorkPause):
+        return cancel.checkpoint()
     return cancel is not None and (cancel() if callable(cancel) else cancel.is_set())
 
 
@@ -141,7 +152,27 @@ def _root(path):
     return path, st
 
 
-def _walk(root, root_st, *, cancel, issues, skip=None, device_only=None, before_directory=None):
+def _scan_scope_guard(root, opened):
+    """Pin the starting directory identity and knowable local volume, not a drive letter."""
+    from .background_scope import volume_identity
+
+    guid = volume_identity(root)
+    error = f"扫描位置已断开或更换：{root}。请重新选择并重新扫描。"
+
+    def verify():
+        try:
+            _, current = _root(root)
+        except (OSError, ValueError) as exc:
+            raise ValueError(error) from exc
+        if (opened.st_dev != current.st_dev
+                or (opened.st_ino and opened.st_ino != current.st_ino)
+                or (guid is not None and volume_identity(root) != guid)):
+            raise ValueError(error)
+    return verify
+
+
+def _walk(root, root_st, *, cancel, issues, skip=None, device_only=None, before_directory=None,
+          seen_directories=None, volume=None):
     """Yield enter/file/exit events; no recursion and no directory name list."""
     stack = []
     active: set[tuple[int, int]] = set()
@@ -176,6 +207,10 @@ def _walk(root, root_st, *, cancel, issues, skip=None, device_only=None, before_
                 entries.close()
                 if identity is not None:
                     active.remove(identity)
+                if complete and seen_directories is not None and identity is not None:
+                    seen_directories.add((volume, *identity))
+                elif not complete and stack:
+                    stack[-1][4] = False
                 yield "exit", path, st, complete
                 continue
             if skip is not None and skip(item.path):
@@ -195,6 +230,8 @@ def _walk(root, root_st, *, cancel, issues, skip=None, device_only=None, before_
                 issues.add(item.path, "跳过不同卷")
                 frame[4] = False
             elif stat.S_ISDIR(st.st_mode):
+                if seen_directories is not None and (volume, st.st_dev, st.st_ino) in seen_directories:
+                    continue
                 if st.st_ino and (st.st_dev, st.st_ino) in active:
                     issues.add(item.path, "跳过循环目录")
                     frame[4] = False
@@ -228,20 +265,25 @@ class _Top:
         return [f[2] for f in sorted(self.items, key=lambda f: f[:2], reverse=True)]
 
 
-def analyze(root, *, cancel=None, progress=None, limit=100, old_days=365) -> DiskReport:
+def analyze(root, *, cancel=None, progress=None, limit=100, old_days=365, before_directory=None) -> DiskReport:
     if not 1 <= limit <= 10_000 or old_days < 0:
         raise ValueError("无效的分析限制或天数")
     _check(cancel)
     root, root_st = _root(root)
+    verify_scope = _scan_scope_guard(root, root_st)
     issues = _Issues()
     counts = defaultdict(lambda: [0, 0])
     top, dirs, empties, temp, old, tiles = [_Top(limit) for _ in range(6)]
+    directory_tiles = _Top(min(20, limit))
+    active_tiles = None
     cutoff = time.time() - old_days * 86400
     seen_links = set()
     frames = []
     files_n = dirs_n = empty_n = temp_n = old_n = total = unique = 0
-    for event, path, st, complete in _walk(root, root_st, cancel=cancel, issues=issues):
+    for event, path, st, complete in _walk(root, root_st, cancel=cancel, issues=issues, before_directory=before_directory):
         if event == "enter":
+            if len(frames) == 1:
+                active_tiles = _Top(min(50, limit))
             if frames:
                 frames[-1][1] += 1
                 dirs_n += 1
@@ -252,8 +294,17 @@ def analyze(root, *, cancel=None, progress=None, limit=100, old_days=365) -> Dis
                 entry = File(path, size, st.st_mtime)
                 frames[-1][0] += size
                 dirs.push(entry, size)
-                if len(frames) == 1 and size:
-                    tiles.push(entry, size)
+                if len(frames) == 2 and size:
+                    active_tiles.push(entry, size)
+                if len(frames) == 1:
+                    if size:
+                        tiles.push(entry, size)
+                        children = active_tiles.result()
+                        omitted = size - sum(child.size for child in children)
+                        if omitted:
+                            children.append(File("", omitted, 0))
+                        directory_tiles.push(DirectoryMap(path, tuple(children)), size)
+                    active_tiles = None
                 if complete and n_items == 0:
                     empty_n += 1
                     empties.push(entry, -st.st_mtime)
@@ -277,6 +328,8 @@ def analyze(root, *, cancel=None, progress=None, limit=100, old_days=365) -> Dis
             top.push(entry, size)
             if len(frames) == 1 and size:
                 tiles.push(entry, size)
+            elif len(frames) == 2 and size:
+                active_tiles.push(entry, size)
             if label == "临时文件":
                 temp_n += 1
                 temp.push(entry, size)
@@ -297,28 +350,28 @@ def analyze(root, *, cancel=None, progress=None, limit=100, old_days=365) -> Dis
     remaining = max(0, total - sum(f.size for f in treemap))
     if remaining:
         treemap.append(File("", remaining, 0))
+    _check(cancel)
+    verify_scope()
     return DiskReport(
         root, capacity, free, files_n, dirs_n, total, unique,
         {k: tuple(v) for k, v in counts.items()}, top.result(), dirs.result(), empty_n, empties.result(),
         temp_n, temp.result(), old_n, old.result(), treemap, issues.count, issues.examples,
+        {tile.path: tile.entries for tile in directory_tiles.result()},
     )
 
 
-def _read_digest(stream, prefix, cancel):
+def _read_digest(stream, prefix, cancel, *, expected_size):
     digest = hashlib.sha256()
-    if prefix is not None:
+    # A live log can keep growing faster than we reach EOF. Read only the
+    # snapshot length; _sha256 rechecks metadata before accepting the digest.
+    remaining = expected_size if prefix is None else min(prefix, expected_size)
+    while remaining:
         _check(cancel)
-        data = stream.read(prefix)
-        if len(data) != prefix:
-            raise OSError("读取样本时文件长度已变更")
+        data = stream.read(min(remaining, 1024 * 1024))
+        if not data:
+            raise OSError("读取时文件长度已变更")
         digest.update(data)
-    else:
-        while True:
-            _check(cancel)
-            data = stream.read(1024 * 1024)
-            if not data:
-                break
-            digest.update(data)
+        remaining -= len(data)
     return digest.hexdigest()
 
 
@@ -329,21 +382,23 @@ def _sha256(path, expected, cancel, *, prefix=None, cache=None):
     if not valid(os.lstat(path)):
         raise OSError("扫描后文件已变更")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(path, flags), "rb") as stream:
+    with os.fdopen(os.open(path, flags), "rb", buffering=0) as stream:
         fd = stream.fileno()
         st = os.fstat(fd)
         if not valid(st):
             raise OSError("打开时文件已变更")
-        marker = change_marker(fd, st) if cache is not None and cache.db is not None else None
-        key = key_for(expected, marker, prefix) if marker is not None else None
+        # Detect writes during a fresh hash even when the cache is disabled.
+        marker = change_marker(fd, st)
+        key = (key_for(expected, marker, prefix)
+               if marker is not None and cache is not None and cache.db is not None else None)
         digest = cache.get(key) if key is not None else None
         hit = digest is not None
         _check(cancel)
         if not hit:
-            digest = _read_digest(stream, prefix, cancel)
+            digest = _read_digest(stream, prefix, cancel, expected_size=st.st_size)
         current = os.fstat(fd)
         if (not valid(current) or not valid(os.lstat(path))
-                or (key is not None and change_marker(fd, current) != marker)):
+                or (marker is not None and change_marker(fd, current) != marker)):
             raise OSError("计算或复用哈希时文件已变更")
         if cache is not None:
             if hit:
@@ -355,27 +410,56 @@ def _sha256(path, expected, cancel, *, prefix=None, cache=None):
     return digest
 
 
+def _scan_root_volume(path, info):
+    if os.name != "nt":
+        return str(info.st_dev)
+    from .archive_win_probe import _identity, _open
+
+    try:
+        with _open(path) as handle:
+            return _identity(handle)[0]
+    except (OSError, ValueError):
+        return None
+
+
 def find_duplicates(root, *, mode="hash", preferred=None, keep="newest", cancel=None, progress=None,
                     limit=100, max_group_files=250, photos_only=False, volume_only=False, exclude=(),
-                    hash_cache=None, roots=None) -> DuplicateReport:
+                    hash_cache=None, roots=None, before_directory=None, consume=None, min_size=0) -> DuplicateReport:
     """Name groups are hints only; suspected duplicates are never acted on."""
     if (mode not in {"hash", "name"} or keep not in {"newest", "shortest"}
-            or (volume_only and mode != "hash")):
+            or (volume_only and mode != "hash") or (consume is not None and (mode != "hash" or roots is None))):
         raise ValueError("不支持的重复检测或保留规则")
+    if type(min_size) is not int or min_size < 0 or (min_size and (
+            mode != "hash" or consume is not None or volume_only or photos_only)):
+        raise ValueError("文件大小门槛只能用于手动完全查重")
     if not 1 <= limit <= 1000 or not 2 <= max_group_files <= 5000:
         raise ValueError("无效的报告限制")
     _check(cancel)
-    sources = [_root(path) for path in (roots if roots is not None else (root,))]
+    joint = roots is not None
+    sources = []
+    root_ids = set()
+    for selection in roots if joint else (root,):
+        path, info = _root(selection)
+        volume = _scan_root_volume(path, info) if joint else str(info.st_dev)
+        key = (volume, info.st_ino) if volume is not None and info.st_ino else (None, path)
+        if key not in root_ids:
+            sources.append((path, info, volume))
+            root_ids.add(key)
     if not sources:
         raise ValueError("请至少选择一个目录")
-    joint = roots is not None
-    root = "  |  ".join(path for path, _ in sources)
+    root = "  |  ".join(path for path, _, _ in sources)
     preferred = os.path.normcase(os.path.abspath(os.fspath(preferred))) if preferred else None
     blocked = tuple(os.path.normcase(os.path.abspath(os.fspath(p))) for p in exclude)
     if hash_cache is not None and mode == "hash":
         name = os.path.normcase(os.path.abspath(hash_cache))
         blocked += tuple(name + suffix for suffix in ("", "-journal", "-wal", "-shm"))
     def skip(path):
+        name = os.path.basename(path).casefold()
+        if name.startswith((".wisefiles-restore-", ".wisefiles-dedup-")) or name.endswith((
+                ".wisevault", ".wisevault-journal", ".wisevault-wal", ".wisevault-shm")):
+            return True
+        if not blocked:
+            return False
         key = os.path.normcase(os.path.abspath(path))
         for folder in blocked:
             try:
@@ -385,9 +469,11 @@ def find_duplicates(root, *, mode="hash", preferred=None, keep="newest", cancel=
                 continue
         return False
 
-    sources = [(path, info) for path, info in sources if not skip(path)]
+    sources = [(path, info, volume) for path, info, volume in sources if not skip(path)]
     if not sources:
-        return DuplicateReport(root, mode, [], 0, 0, 0, [], photos_only, volume_only, joint=joint)
+        return DuplicateReport(root, mode, [], 0, 0, 0, [], photos_only, volume_only, joint=joint, min_size=min_size)
+    # Write-capable consumers already verify source and vault identities before mutation.
+    scopes = tuple(_scan_scope_guard(path, info) for path, info, _ in sources) if consume is None else ()
     issues = _Issues()
     with tempfile.TemporaryDirectory(prefix="wisefiles-dup-") as temp:
         db = sqlite3.connect(Path(temp) / "duplicates.db")
@@ -407,14 +493,29 @@ def find_duplicates(root, *, mode="hash", preferred=None, keep="newest", cancel=
             """)
             pending = []
             files_n = 0
-            walks = (_walk(path, info, cancel=cancel, issues=issues, skip=skip if blocked else None,
-                           device_only=info.st_dev if volume_only else None)
-                     for path, info in sources)
-            for event, path, st, _ in itertools.chain.from_iterable(walks):
+            seen_directories = set()
+
+            def walk_sources():
+                for path, info, volume in sorted(sources, key=lambda item: len(Path(item[0]).parts)):
+                    seen = seen_directories if joint and volume is not None else None
+                    if seen is not None and (volume, info.st_dev, info.st_ino) in seen:
+                        continue
+                    for event, item_path, st, complete in _walk(
+                            path, info, cancel=cancel, issues=issues, skip=skip,
+                            device_only=info.st_dev if volume_only else None,
+                            before_directory=before_directory, seen_directories=seen, volume=volume):
+                        actual_volume = volume if st.st_dev == info.st_dev else _scan_root_volume(item_path, st)
+                        yield event, item_path, st, actual_volume
+
+            for event, path, st, volume in walk_sources():
                 if event != "file":
                     continue
                 # Unknown identity or an already shared file is not provably reclaimable.
                 if volume_only and (not st.st_ino or st.st_nlink != 1 or st.st_size <= 0):
+                    continue
+                if consume is not None and (volume is None or not st.st_ino or st.st_nlink != 1 or st.st_size <= 0):
+                    continue
+                if st.st_size < min_size:
                     continue
                 if photos_only and category_for(path) != "图片":
                     continue
@@ -429,14 +530,6 @@ def find_duplicates(root, *, mode="hash", preferred=None, keep="newest", cancel=
                     is_preferred = preferred is not None and os.path.commonpath([p, preferred]) == preferred
                 except ValueError:
                     is_preferred = False
-                volume = str(st.st_dev)
-                if joint and mode == "hash" and os.name == "nt" and st.st_nlink > 1:
-                    try:
-                        _, marker = _duplicate_snapshot(path, st.st_size)
-                    except (OSError, ValueError) as exc:
-                        issues.add(path, exc)
-                        marker = None
-                    volume = marker[0] if marker is not None else None
                 pending.append((path, os.path.basename(path).casefold(), st.st_size, st.st_mtime, str(st.st_mtime_ns),
                                 str(st.st_dev), str(st.st_ino), st.st_nlink, int(is_preferred), volume))
                 if len(pending) >= 1024:
@@ -447,10 +540,10 @@ def find_duplicates(root, *, mode="hash", preferred=None, keep="newest", cancel=
             db.executemany("INSERT OR IGNORE INTO files VALUES (?,?,?,?,?,?,?,?,?,?)", pending)
             # Keep physically linked aliases together even when paths are in different folders.
             if mode == "hash":
-                db.executescript("""
+                aliases = "1" if joint else "f.links>1"
+                db.executescript(f"""
                 CREATE INDEX file_identity ON files(volume,inode);
-                CREATE INDEX files_links ON files(links);
-                DELETE FROM files AS f WHERE links>1 AND inode!='0' AND EXISTS (
+                DELETE FROM files AS f WHERE {aliases} AND inode!='0' AND EXISTS (
                     SELECT 1 FROM files AS g WHERE f.volume=g.volume AND f.inode=g.inode
                     AND (g.preferred>f.preferred OR (g.preferred=f.preferred
                     AND (length(g.path)<length(f.path) OR (length(g.path)=length(f.path) AND g.path<f.path))))
@@ -475,6 +568,8 @@ def find_duplicates(root, *, mode="hash", preferred=None, keep="newest", cancel=
                         if prefix is not None or size < _SAMPLE_MIN_SIZE:
                             candidates += 1
                         try:
+                            if before_directory is not None:
+                                before_directory(path)
                             digest = _sha256(path, (int(device), int(inode), size, int(mtime)),
                                              cancel, prefix=prefix, cache=cache)
                         except OSError as exc:
@@ -483,11 +578,13 @@ def find_duplicates(root, *, mode="hash", preferred=None, keep="newest", cancel=
                             db.execute(f"INSERT INTO {table} VALUES (?,?,?)", (path, size, digest))
                         if progress and checked % 32 == 0:
                             progress(files_n + checked)
-                groups = db.execute("""SELECT size,digest,count(*) AS n FROM hashes GROUP BY size,digest
-                    HAVING n>1 ORDER BY size*(n-1) DESC,digest""")
+                groups = db.execute("""SELECT hashes.size,digest,count(*) AS n,
+                    count(CASE WHEN files.inode!='0' THEN files.volume END)
+                    FROM hashes JOIN files USING(path) GROUP BY hashes.size,digest
+                    HAVING n>1 ORDER BY hashes.size*(n-1) DESC,digest""")
             else:
                 candidates = files_n
-                groups = db.execute("""SELECT 0,name,count(*) AS n FROM files GROUP BY name
+                groups = db.execute("""SELECT 0,name,count(*) AS n,0 FROM files GROUP BY name
                     HAVING n>1 ORDER BY n DESC,name""")
             # Do not allow user-controlled text to become SQL syntax.
             sort = "mtime DESC,length(path),path" if keep == "newest" else "length(path),mtime DESC,path"
@@ -495,28 +592,38 @@ def find_duplicates(root, *, mode="hash", preferred=None, keep="newest", cancel=
             out = []
             group_count = 0
             candidate_bytes = 0
-            for size, key, count in groups:
+            for size, key, count, known in groups:
                 _check(cancel)
                 group_count += 1
+                if consume is not None:
+                    paths = db.execute(f"""SELECT path FROM files WHERE path IN
+                        (SELECT path FROM hashes WHERE size=? AND digest=?) ORDER BY {order}""",
+                        (size, key))
+                    consume(key, size, (row[0] for row in paths))
+                    continue
                 if volume_only:
                     candidate_bytes += size * (count - 1)
                 if len(out) == limit:
                     continue
                 if mode == "hash":
-                    members = db.execute(f"""SELECT path,size,mtime FROM files WHERE path IN
+                    members = db.execute(f"""SELECT path,size,mtime,volume IS NOT NULL AND inode!='0' FROM files WHERE path IN
                         (SELECT path FROM hashes WHERE size=? AND digest=?) ORDER BY {order} LIMIT ?""",
                         (size, key, max_group_files))
                 else:
-                    members = db.execute(f"""SELECT path,size,mtime FROM files WHERE name=?
+                    members = db.execute(f"""SELECT path,size,mtime,0 FROM files WHERE name=?
                         ORDER BY {order} LIMIT ?""", (key, max_group_files))
-                shown = tuple(File(path, n, mtime) for path, n, mtime in members)
+                shown = tuple(File(path, n, mtime, bool(known_id)) for path, n, mtime, known_id in members)
                 out.append(DuplicateGroup(
-                    mode, key, shown, shown[0].path, count, size * (count - 1) if mode == "hash" else 0
+                    mode, key, shown, shown[0].path, count, size * max(0, (known if joint else count) - 1)
+                    if mode == "hash" else 0
                 ))
             if progress:
                 progress(files_n + checked if mode == "hash" else files_n)
+            _check(cancel)
+            for verify_scope in scopes:
+                verify_scope()
             return DuplicateReport(root, mode, out, group_count, candidates, issues.count, issues.examples,
-                                   photos_only, volume_only, candidate_bytes, cache.hits, cache.reads, joint)
+                                   photos_only, volume_only, candidate_bytes, cache.hits, cache.reads, joint, min_size)
         except sqlite3.OperationalError:
             _check(cancel)
             raise
@@ -697,7 +804,7 @@ def _duplicate_snapshot(path, size):
 
     expected = identity(_safe_chain(Path(path)))
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(path, flags), "rb") as stream:
+    with os.fdopen(os.open(path, flags), "rb", buffering=0) as stream:
         current = os.fstat(stream.fileno())
         if identity(current) != expected or identity(os.lstat(path)) != expected:
             raise OSError(f"打开时文件身份已变更：{path}")

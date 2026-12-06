@@ -14,10 +14,6 @@ from urllib.request import urlopen
 from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parents[1]
-BUILD = ROOT / "build"
-ARTIFACTS = ROOT / "artifacts"
-WHEELS = BUILD / "wheels"
-STAGE = BUILD / "win-stage"
 PRODUCT = run_path(str(ROOT / "wise" / "__init__.py"))
 VERSION = PRODUCT["__version__"]
 DISPLAY_NAME = PRODUCT["DISPLAY_NAME"]
@@ -58,28 +54,37 @@ def x64_pe(path):
         return f.read(6) == b"PE\x00\x00\x64\x86"
 
 
-def win_uninstall_manifest():
+def win_uninstall_manifest(stage, manifest):
     lines = ["; Generated from the exact staged runtime: never recursively delete user data."]
-    for path in sorted(p for p in STAGE.rglob("*") if p.is_file()):
-        rel = str(path.relative_to(STAGE)).replace("/", "\\")
+    for path in sorted(p for p in stage.rglob("*") if p.is_file()):
+        rel = str(path.relative_to(stage)).replace("/", "\\")
         if any(c in rel for c in ('"', "\n", "\r", "$")):
             raise ValueError(f"Unsafe NSIS path {rel}")
         lines.append(f'Delete "$INSTDIR\\{rel}"')
-    for path in sorted((p for p in STAGE.rglob("*") if p.is_dir()),
+    for path in sorted((p for p in stage.rglob("*") if p.is_dir()),
                        key=lambda p: (-len(p.parts), str(p))):
-        rel = str(path.relative_to(STAGE)).replace("/", "\\")
+        rel = str(path.relative_to(stage)).replace("/", "\\")
         lines.append(f'RMDir "$INSTDIR\\{rel}"')
-    (BUILD / "windows-uninstall-files.nsh").write_text("\n".join(lines)+"\n", encoding="utf-8")
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--output-root", type=Path, default=ROOT,
+                        help="Parent of the build/ and artifacts/ output directories")
     parser.add_argument("--no-download", action="store_true", help="Use archives already in build/")
     parser.add_argument("--makensis", help="Optional path to the NSIS compiler")
     args = parser.parse_args()
-    BUILD.mkdir(exist_ok=True)
-    WHEELS.mkdir(exist_ok=True)
-    ARTIFACTS.mkdir(exist_ok=True)
+    output_root = args.output_root.resolve()
+    build = output_root / "build"
+    artifacts = output_root / "artifacts"
+    wheel_dir = build / "wheels"
+    stage = build / "win-stage"
+    manifest = build / "windows-uninstall-files.nsh"
+    if stage.exists():
+        raise FileExistsError(f"Rename or remove the previous staging directory before rebuilding: {stage}")
+    wheel_dir.mkdir(parents=True, exist_ok=True)
+    artifacts.mkdir(parents=True, exist_ok=True)
     locked = dict()
     for line in (ROOT / "scripts/windows-wheels.txt").read_text().splitlines():
         m = re.fullmatch(r"([A-Za-z0-9_]+)==([\d.]+) --hash=sha256:([0-9a-f]{64})", line)
@@ -89,22 +94,19 @@ def main():
     if not args.no_download:
         subprocess.run([sys.executable,"-m","pip","download","--require-hashes","--only-binary=:all:",
             "--platform","win_amd64","--implementation","cp","--python-version","3.13","--abi","cp313",
-            "-d",str(WHEELS),"-r",str(ROOT/"scripts/windows-wheels.txt")],check=True)
-    embed = BUILD / "python-embed.zip"
+            "-d",str(wheel_dir),"-r",str(ROOT/"scripts/windows-wheels.txt")],check=True)
+    embed = build / "python-embed.zip"
     if not embed.exists() and not args.no_download:
         url = f"https://www.python.org/ftp/python/{PYTHON_VERSION}/python-{PYTHON_VERSION}-embed-amd64.zip"
         with urlopen(url,timeout=60) as source, embed.open("xb") as target:
             shutil.copyfileobj(source,target)
     checked_archive(embed,PYTHON_DIGEST)
 
-    if STAGE.exists():
-        raise FileExistsError(f"Rename or remove the previous staging directory before rebuilding: {STAGE}")
-    STAGE.mkdir()
-    runtime = STAGE / "runtime"
-    runtime.mkdir()
+    runtime = stage / "runtime"
+    runtime.mkdir(parents=True)
     extract(embed,runtime)
     wheels = {}
-    for wheel in WHEELS.glob("*.whl"):
+    for wheel in wheel_dir.glob("*.whl"):
         pieces = wheel.stem.split("-")
         key = (pieces[0].lower(),pieces[1])
         if key in locked and digest(wheel) == locked[key]:
@@ -124,22 +126,22 @@ def main():
     for p in site.rglob("*.pyd"):
         if not x64_pe(p):
             raise ValueError(f"Not a Windows AMD64 extension: {p.name}")
-    shutil.copytree(ROOT / "wise", STAGE / "wise", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    shutil.copytree(ROOT / "licenses", STAGE / "licenses")
-    for filename in ("run.py","README.md","THIRD_PARTY.md"):
-        shutil.copy2(ROOT / filename, STAGE / filename)
-    shutil.copytree(ROOT / "docs", STAGE / "docs")
-    (STAGE / "Start-WiseFiles.cmd").write_bytes(
+    shutil.copytree(ROOT / "wise", stage / "wise", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    shutil.copytree(ROOT / "licenses", stage / "licenses")
+    for filename in ("run.py", "README.md", "THIRD_PARTY.md", "LICENSE"):
+        shutil.copy2(ROOT / filename, stage / filename)
+    shutil.copytree(ROOT / "docs", stage / "docs")
+    (stage / "Start-WiseFiles.cmd").write_bytes(
         b'@echo off\r\nstart "" "%~dp0runtime\\pythonw.exe" -B "%~dp0run.py" --home "%~dp0Data"\r\n')
-    (STAGE / "Smoke-Test.cmd").write_bytes(
+    (stage / "Smoke-Test.cmd").write_bytes(
         b'@echo off\r\n"%~dp0runtime\\python.exe" -B "%~dp0run.py" --home "%TEMP%\\WiseFilesSmoke-%RANDOM%-%RANDOM%" --smoke-test\r\nexit /b %errorlevel%\r\n')
-    win_uninstall_manifest()
+    win_uninstall_manifest(stage, manifest)
 
-    portable = ARTIFACTS / f"{DISPLAY_NAME}-{VERSION}-Windows-x64-Portable.zip"
+    portable = artifacts / f"{DISPLAY_NAME}-{VERSION}-Windows-x64-Portable.zip"
     with ZipFile(portable, "x", ZIP_DEFLATED, compresslevel=4) as z:
-        for p in sorted(STAGE.rglob("*")):
+        for p in sorted(stage.rglob("*")):
             if p.is_file():
-                z.write(p,(Path("WiseFiles")/p.relative_to(STAGE)).as_posix())
+                z.write(p,(Path("WiseFiles")/p.relative_to(stage)).as_posix())
     with ZipFile(portable) as z:
         if bad := z.testzip():
             raise ValueError(f"Corrupt ZIP member: {bad}")
@@ -148,15 +150,17 @@ def main():
     if args.makensis:
         option = "/V2" if sys.platform == "win32" else "-V2"
         define = "/D" if sys.platform == "win32" else "-D"
+        raw_setup = artifacts / f"WiseFiles-{VERSION}-Windows-x64-Setup.exe"
+        setup = artifacts / f"{DISPLAY_NAME}-{VERSION}-Windows-x64-Setup.exe"
+        if setup.exists() or raw_setup.exists():
+            raise FileExistsError(f"Will not overwrite an existing installer in {artifacts}")
         subprocess.run([args.makensis, option, f"{define}WISEFILES_VERSION={VERSION}",
+                        f"{define}WISEFILES_STAGE={stage}", f"{define}WISEFILES_MANIFEST={manifest}",
+                        f"{define}WISEFILES_SETUP={raw_setup}",
                         str(ROOT / "scripts/windows-package.nsi")], cwd=ROOT / "scripts", check=True)
-        raw_setup = ARTIFACTS / f"WiseFiles-{VERSION}-Windows-x64-Setup.exe"
-        setup = ARTIFACTS / f"{DISPLAY_NAME}-{VERSION}-Windows-x64-Setup.exe"
         with raw_setup.open("rb") as f:
             if f.read(2) != b"MZ":
                 raise ValueError("NSIS did not create a Windows executable")
-        if setup.exists():
-            raise FileExistsError(f"Will not overwrite {setup}")
         raw_setup.rename(setup)
         print(f"{setup.name}: {setup.stat().st_size:,} bytes, SHA-256 {digest(setup)}", flush=True)
 

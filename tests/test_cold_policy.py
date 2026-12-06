@@ -161,3 +161,84 @@ def test_process_audit_full_path(event, id_key, path_key_name):
         <EventData><Data Name="{id_key}">0x42</Data><Data Name="{path_key_name}">C:\Tools\程序.exe</Data></EventData>
         </Event>''')
     assert record["pid"] == 66 and Path(record["path"]).name == "程序.exe"
+
+
+def test_repeat_errors_back_off_and_retain_reason_across_ticks(registered, monkeypatch):
+    from wise import cold_policy
+    store,disk,exe,audit=registered
+    run(store,disk,audit,100)
+    original=cold_policy.plan
+    tries=[]
+    def bad_plan(*args,**kwargs):
+        tries.append(1)
+        raise OSError("模拟磁盘资源忙")
+    monkeypatch.setattr(cold_policy,"plan",bad_plan)
+    first=100+DAY
+    run(store,disk,audit,first)
+    saved=store.get(exe.parent)
+    assert saved.next_scan==first+300 and saved.retry_failures==1
+    run(store,disk,audit,first+60)
+    assert len(tries)==1 and "模拟磁盘资源忙" in store.get(exe.parent).status
+    run(store,disk,audit,first+300)
+    assert len(tries)==2 and store.get(exe.parent).next_scan==first+900
+    monkeypatch.setattr(cold_policy,"plan",original)
+    run(store,disk,audit,first+900)
+    saved=store.get(exe.parent)
+    assert saved.retry_failures==0 and not saved.retry_reason
+    assert disk.provider(exe)==2
+
+
+def test_native_failure_backoff_is_capped(registered, monkeypatch):
+    from wise import cold_policy
+    store,disk,exe,audit=registered
+    run(store,disk,audit,100)
+    def failed(*_,**__):
+        return 0,0,0,"模拟原生压缩失败"
+    monkeypatch.setattr(cold_policy,"apply",failed)
+    when=100+DAY
+    for delay in (300,600,1200,2400,3600,3600):
+        run(store,disk,audit,when)
+        policy=store.get(exe.parent)
+        assert policy.next_scan==when+delay and "模拟原生压缩失败" in policy.status
+        when=policy.next_scan
+    assert not disk.calls
+
+
+def test_full_batch_without_changes_advances_and_allocation_unknown_is_success(registered, monkeypatch):
+    store, disk, exe, audit = registered
+    monkeypatch.setattr(cold, "MAX_FILES", 2)
+    root = exe.parent
+    for name in ("0.dll", "1.dll", "2.dll"):
+        (root / name).write_bytes(b"compressible" * 6000)
+    original_run = disk.run
+    original_occupied = disk.occupied
+    attempted = []
+
+    def run_native(path, algorithm, identity):
+        attempted.append(path.name)
+        if path.name not in {"0.dll", "1.dll"}:
+            original_run(path, algorithm, identity)
+
+    def occupied(path):
+        if path.name == "2.dll" and disk.provider(path):
+            raise OSError("allocation unavailable")
+        return original_occupied(path)
+
+    monkeypatch.setattr(disk, "run", run_native)
+    monkeypatch.setattr(disk, "occupied", occupied)
+    run(store, disk, audit, 100)
+    then = 100 + DAY
+    run(store, disk, audit, then)
+    assert attempted == ["0.dll", "1.dll"]
+    assert store.get(root).scan_after == "1.dll"
+    run(store, disk, audit, then + 60)
+    saved = store.get(root)
+    assert attempted == ["0.dll", "1.dll", "2.dll", "demo.exe"]
+    assert saved.result["changed"] == 2 and saved.result["allocation_unknown"] == 1
+    assert saved.retry_failures == 0
+    run(store, disk, audit, then + 120)
+    run(store, disk, audit, then + 120 + DAY)
+    assert attempted == ["0.dll", "1.dll", "2.dll", "demo.exe"]
+    (root / "0.dll").write_bytes(b"new image data" * 6000)
+    run(store, disk, audit, then + 120 + 2 * DAY)
+    assert attempted[-1] == "0.dll" and attempted.count("1.dll") == 1

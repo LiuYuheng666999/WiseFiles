@@ -71,6 +71,39 @@ class BrowserTests(unittest.TestCase):
         self.wait_for_rows(4)
         self.assertTrue(b._model.isReadOnly())
 
+    def test_history_skips_missing_folder_in_both_directions(self):
+        b = self.browser
+        finish = self.folder / "终点"
+        finish.mkdir()
+        self.assertTrue(b.navigate(self.child))
+        self.assertTrue(b.navigate(finish))
+        self.child.rmdir()
+        b.refresh()  # Force the real Qt model to see the deleted directory.
+        b.go_back()
+        self.assertEqual(b.location(), self.folder)
+        self.assertEqual(b.current_tab().address.text(), str(self.folder))
+        self.assertTrue(b.current_tab().note.isHidden())
+        b.go_forward()
+        self.assertEqual(b.location(), finish)
+        self.assertFalse(b.current_tab().forward_button.isEnabled())
+
+    def test_history_all_unavailable_keeps_current_folder_and_future_retry(self):
+        b = self.browser
+        finish = self.folder / "终点"
+        finish.mkdir()
+        b.new_tab(self.child)
+        self.assertTrue(b.navigate(finish))
+        self.child.rmdir()
+        b.refresh()
+        b.go_back()
+        self.assertEqual(b.location(), finish)
+        self.assertEqual(b.current_tab().address.text(), str(finish))
+        self.assertIn("无法打开", b.current_tab().note.text())
+        self.child.mkdir()
+        b.refresh()
+        b.go_back()
+        self.assertEqual(b.location(), self.child)
+
     def test_filter_selection_clipboard_request_and_grid_activation(self):
         b = self.browser
         tab = b.current_tab()

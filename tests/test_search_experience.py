@@ -96,3 +96,32 @@ def test_real_desktop_scope_recency_presets_and_result_actions(tmp_path, monkeyp
     finally:
         wait(lambda: not ui.jobs)
         ui.close()
+
+
+def test_exclude_folder_names_only_affects_results_and_before_paging(tmp_path):
+    from wise.index import Index
+    root = tmp_path / "source"
+    contents = ["备份/report.txt","备份2/report.txt","嵌套/备份/report.txt","资料/备份"]
+    for path in contents:
+        p = root / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("synthetic",encoding="utf-8")
+    index = Index(tmp_path / "index.db")
+    index.scan(root)
+    assert len(index.search("report")) == 3
+    assert [Path(r["path"]).parent.name for r in index.search("report",exclude_folders="备份",limit=1)] == ["备份2"]
+    assert {Path(r["path"]).relative_to(root).as_posix() for r in index.search("备份",exclude_folders="备份")} == {"备份2","资料/备份"}
+    assert len(index.search("report")) == 3
+
+
+def test_exclude_is_retained_in_presets_and_rejects_patterns(tmp_path):
+    from wise.search_presets import preset
+    saved = preset("少搜点", inputs={"exclude_folders":"备份，node_modules，备份"})
+    assert saved["inputs"] == {"exclude_folders":"备份, node_modules"}
+    for value in ("../备份", "D:\\备份", "备*", ".."):
+        with pytest.raises(ValueError):
+            preset("坏规则", inputs={"exclude_folders":value})
+    state = State(tmp_path)
+    state.settings["search_presets"] = [saved]
+    state.save()
+    assert State(tmp_path).settings["search_presets"] == [saved]

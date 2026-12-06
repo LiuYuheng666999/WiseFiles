@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 import csv
 import ctypes
 from ctypes import wintypes as w
@@ -95,6 +95,13 @@ class Plan:
     skipped: int
     recovery_token: str | None = None
     skip_reasons: tuple[tuple[str, int], ...] = ()
+    next_cursor: str | None = None
+
+
+@dataclass
+class BatchDetails:
+    unknown_allocation: int = 0
+    no_gain: dict = field(default_factory=dict)
 
 class WindowsWof:
     def __init__(self):
@@ -277,7 +284,7 @@ def _ordinary_child(root,p):
 
 def suggested_algo(p, size):
     """Sample the start, middle and end; the final savings are measured by Windows."""
-    block=min(size,65536)
+    block = min(max(1, size // 3), 65536)
     raw=encoded=0
     with p.open("rb") as f:
         for position in sorted({0,max(0,(size-block)//2),max(0,size-block)}):
@@ -291,7 +298,12 @@ def suggested_algo(p, size):
         return "LZX"
     return "XPRESS4K" if size<1024*1024 else "XPRESS8K"
 
-def plan(root,api,*,cancel=None):
+def _scan_order(relative):
+    path = Path(relative)
+    return path.parts[:-1], path.name
+
+
+def plan(root, api, *, cancel=None, after=None, cooling=None):
     root=path_check(root)
     identity, relroot=api.volume(root)
     relroot=relroot.casefold()
@@ -299,15 +311,20 @@ def plan(root,api,*,cancel=None):
     def skip(reason):
         skipped[reason] = skipped.get(reason, 0) + 1
 
-    def preview():
-        return Plan(root, identity, relroot, tuple(entries), sum(skipped.values()), skip_reasons=tuple(skipped.items()))
+    def preview(next_cursor=None):
+        return Plan(root, identity, relroot, tuple(entries), sum(skipped.values()),
+                    skip_reasons=tuple(skipped.items()), next_cursor=next_cursor)
 
     def verify():
         if cancel and cancel.is_set():
             raise ValueError("预览已取消")
         if scope(root,api)!=(identity,relroot):
             raise OSError("磁盘或目录已变化，请重新选择和预览")
-    for directory, dirs, files in os.walk(root,followlinks=False):
+    def scan_error(_):
+        skip("无法读取目录")
+
+    cursor = _scan_order(after) if after else None
+    for directory, dirs, files in os.walk(root, followlinks=False, onerror=scan_error):
         verify()
         dirs[:] = sorted(n for n in dirs if _ordinary_child(root,Path(directory)/n))
         for n in sorted(files):
@@ -317,7 +334,10 @@ def plan(root,api,*,cancel=None):
             if p.suffix.casefold() not in SUFFIXES:
                 continue
             try:
-                rel=str(p.relative_to(root)); path_check(root,rel,resource=True)
+                rel = str(p.relative_to(root))
+                if cursor is not None and _scan_order(rel) <= cursor:
+                    continue
+                path_check(root, rel, resource=True)
                 prior=sig(p)
                 if prior[2] < 65536:
                     skip("文件小于 64 KiB")
@@ -332,17 +352,20 @@ def plan(root,api,*,cancel=None):
                 if not hint:
                     skip("抽样收益不足")
                     continue
+                if cooling and cooling(rel, prior, hint):
+                    skip("压缩状态此前未改变，等待再次尝试")
+                    continue
                 bits=digest(p,cancel)
                 if sig(p) != prior:
                     raise OSError("生成预览时文件发生变化")
-                entries.append(Entry(rel,prior,bits,api.occupied(p),hint))
+                entries.append(Entry(rel, prior, bits, _occupied(api, p), hint))
             except _Cancelled:
                 raise ValueError("预览已取消") from None
             except (OSError,ValueError):
                 skip("身份、属性或内容未能核实")
             if len(entries) == MAX_FILES:
                 verify()
-                return preview()
+                return preview(entries[-1].relative)
     verify()
     return preview()
 
@@ -515,7 +538,7 @@ def restore_capacity(preview, api, journal_dir, *, selection=None, cancel=None):
 
 
 def apply(preview, api, journal_dir, *, algorithm=None, cancel=None, verify_step=None,
-          selection=None, retry_uncompressed=False):
+          selection=None, retry_uncompressed=False, details=None):
     if algorithm is not None and algorithm not in (*ALGORITHMS,"AUTO"):
         raise ValueError("不支持的压缩方案")
     root=path_check(preview.root)
@@ -526,11 +549,11 @@ def apply(preview, api, journal_dir, *, algorithm=None, cancel=None, verify_step
         if cancel is not None and cancel.is_set():
             return 0,0,0,"已取消"
         return _apply_locked(preview, api, journal_dir, root, identity, relroot,
-                             algorithm, cancel, verify_step, selection, retry_uncompressed)
+                             algorithm, cancel, verify_step, selection, retry_uncompressed, details)
 
 
 def _apply_locked(preview, api, journal_dir, root, identity, relroot, algorithm,
-                  cancel, verify_step, selection, retry_uncompressed):
+                  cancel, verify_step, selection, retry_uncompressed, details):
     _guard_running(root,api.running_names())
     journal=Journal(journal_dir,identity,relroot)
     records=journal.read()
@@ -541,7 +564,9 @@ def _apply_locked(preview, api, journal_dir, root, identity, relroot, algorithm,
     missing = []
 
     def result(reason=""):
-        if unknown:
+        if details is not None:
+            details.unknown_allocation = unknown
+        elif unknown:
             suffix = f"{unknown} 项占用读数未知，净差仅汇总有完整读数的项目"
             reason = "；".join(part for part in (reason, suffix) if part)
         return done, unchanged, bytes_saved, reason
@@ -614,6 +639,9 @@ def _apply_locked(preview, api, journal_dir, root, identity, relroot, algorithm,
             api.run(p,choice,identity)
             if scope(root,api)!=(identity,relroot) or sig(p)[:3]!=prior[:3] or digest(p)!=data["hash"]:
                 raise ValueError("操作后无法核对原始数据；记录保留，停止")
+            finished_signature = sig(p)
+            if finished_signature[:3] != prior[:3]:
+                raise ValueError("操作后文件身份已变化；记录保留，停止")
             after = _occupied(api, p)
             actual_provider = api.provider(p)
             if not algorithm and actual_provider != 0:
@@ -632,6 +660,8 @@ def _apply_locked(preview, api, journal_dir, root, identity, relroot, algorithm,
                 done += 1
             else:
                 unchanged += 1
+                if details is not None and algorithm and actual_provider == 0:
+                    details.no_gain[rel] = (finished_signature, choice)
             if actual_provider == 0:
                 records.pop(rel, None)
             else:

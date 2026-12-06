@@ -1,7 +1,16 @@
 ﻿Unicode true
 !define DISPLAY_NAME "文件快速检索工具"
+!ifndef WISEFILES_STAGE
+  !define WISEFILES_STAGE "..\build\win-stage"
+!endif
+!ifndef WISEFILES_MANIFEST
+  !define WISEFILES_MANIFEST "..\build\windows-uninstall-files.nsh"
+!endif
+!ifndef WISEFILES_SETUP
+  !define WISEFILES_SETUP "..\artifacts\WiseFiles-${WISEFILES_VERSION}-Windows-x64-Setup.exe"
+!endif
 Name "${DISPLAY_NAME} ${WISEFILES_VERSION}"
-OutFile "..\artifacts\WiseFiles-${WISEFILES_VERSION}-Windows-x64-Setup.exe"
+OutFile "${WISEFILES_SETUP}"
 InstallDir "$LOCALAPPDATA\Programs\WiseFiles"
 RequestExecutionLevel user
 SetCompressor lzma
@@ -34,7 +43,7 @@ FunctionEnd
 Section "${DISPLAY_NAME}"
   SetOutPath "$INSTDIR"
   SetOverwrite on
-  File /r "..\build\win-stage\*.*"
+  File /r "${WISEFILES_STAGE}\*.*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateDirectory "$SMPROGRAMS\${DISPLAY_NAME}"
   CreateShortcut "$SMPROGRAMS\${DISPLAY_NAME}\${DISPLAY_NAME}.lnk" "$INSTDIR\runtime\pythonw.exe" '-B "$INSTDIR\run.py"'
@@ -59,7 +68,7 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\${DISPLAY_NAME}"
   Delete "$DESKTOP\${DISPLAY_NAME}.lnk"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\WiseFiles"
-  !include "..\build\windows-uninstall-files.nsh"
+  !include "${WISEFILES_MANIFEST}"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 SectionEnd

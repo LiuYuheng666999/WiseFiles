@@ -15,9 +15,11 @@ jobs:
       - name: Run safe fixture tests
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python -m pytest -q --basetemp build/pytest
+        run: python -m pytest -q --basetemp "$env:RUNNER_TEMP/wise-pytest"
       - name: Smoke test Windows Qt desktop entry
-        run: python -m wise --smoke-test --home build/source-smoke
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -B run.py --smoke-test --home build/source-smoke
       - name: Set up NSIS if missing
         shell: pwsh
         run: |
@@ -28,9 +30,17 @@ jobs:
           }
       - name: Build and smoke test embedded Windows distribution
         shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
         run: |
           $compiler = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
-          python scripts/build_windows.py --makensis "$compiler"
+          python scripts/build_windows.py --output-root build/ci-windows --makensis "$compiler"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          .\build\win-stage\runtime\python.exe -B .\build\win-stage\run.py --smoke-test --home build/portable-smoke
+          $stage = ".\build\ci-windows\build\win-stage"
+          & "$stage\runtime\python.exe" -B "$stage\run.py" --smoke-test --home build/portable-smoke
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 文件快速检索工具-Windows-x64
+          path: build/ci-windows/artifacts/*
+          if-no-files-found: error

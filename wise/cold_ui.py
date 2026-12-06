@@ -126,9 +126,12 @@ class ColdPanel(QWidget):
         result = policy.result
         if result:
             saved = result["saved"]
-            impact = ("实际释放 " + human_size(saved) if saved > 0 else
-                      "实际增加 " + human_size(-saved) if saved < 0 else "已核实占用净变化 0 B")
+            impact = ("已核实占用净减少 " + human_size(saved) if saved > 0 else
+                      "已核实占用净增加 " + human_size(-saved) if saved < 0 else
+                      "本批净占用未知" if result.get("allocation_unknown") else "已核实占用净变化 0 B")
             lines.append(f"{date(result['time'])}，状态改变 {result['changed']} 项，跳过 {result['skipped']} 项，{impact}")
+            if result.get("pending"):
+                lines.append(f"还有 {result['pending']} 项待处理")
             if result["message"]:
                 lines.append(result["message"])
             if result["reasons"]:
@@ -324,10 +327,10 @@ class ColdPanel(QWidget):
         days = self.auto_days.value()
         if QMessageBox.question(
             self, "启用关闭窗口后的自动压缩",
-            f"{preview.root}\\n\\n"
+            f"{preview.root}\n\n"
             f"本目录及子目录内目前和以后符合规则的程序文件都在授权范围内。"
             f"连续闲置 {days} 天、接电且空闲后，Windows 才按批透明压缩。"
-            "原快捷方式与 EXE 可照常使用。\\n\\n"
+            "原快捷方式与 EXE 可照常使用。\n\n"
             "启用前会新建并清理隔离样本，验证本盘的压缩及还原。"
             "后台需能读取 Windows 安全日志中的进程创建和退出事件。"
             "可在「管理后台压缩」中暂停或移除，可用「只查看还原记录」手动还原。",

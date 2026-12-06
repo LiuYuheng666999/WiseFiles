@@ -103,3 +103,37 @@ def volume_identity(path):
         return guid.value.casefold() if get(root, guid, len(guid)) else None
     except (AttributeError, OSError):
         return None
+
+
+def _scan_drive_snapshot(mask, drive_type, identify):
+    """Explicit 'This PC' selection, independent of background-classification defaults."""
+    found = {}
+    seen = set()
+    for i, letter in enumerate(ascii_uppercase):
+        root = letter + ":\\"
+        if not mask & (1 << i) or drive_type(root) not in (2, 3):
+            continue
+        guid = identify(root)
+        if guid and guid not in seen:
+            found[root] = guid
+            seen.add(guid)
+    return found
+
+
+def scan_drive_snapshot():
+    if os.name != "nt":
+        return {}
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    try:
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        logical = kernel.GetLogicalDrives
+        logical.argtypes = []
+        logical.restype = w.DWORD
+        drive_type = kernel.GetDriveTypeW
+        drive_type.argtypes = [w.LPCWSTR]
+        drive_type.restype = w.UINT
+        return _scan_drive_snapshot(logical(), drive_type, volume_identity)
+    except (AttributeError, OSError):
+        return {}

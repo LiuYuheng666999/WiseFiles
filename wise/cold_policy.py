@@ -10,13 +10,16 @@ import subprocess
 import time
 from uuid import uuid4
 
-from .cold import MAX_FILES, WindowsWof, _guard_running, _ordinary_child, _volume_lock, apply, path_check, plan, scope
+from .cold import BatchDetails, WindowsWof, _guard_running, _ordinary_child, _volume_lock, apply, path_check, plan, scope
 from .cold_auto import idle_and_power
 from .cold_windows import AuditGap, WindowsAudit
 from .state import path_key
 
 DAY = 86400
 DATABASE = "cold-policies.sqlite3"
+NO_GAIN_COOLDOWN = 7 * DAY
+RETRY_MIN_SECONDS = 300
+RETRY_MAX_SECONDS = 3600
 NEEDS_AUDIT = "观察不足：需允许读取 Windows 安全日志，并启用进程创建和终止成功审核。"
 
 
@@ -40,6 +43,9 @@ class Policy:
     checked: float | None = None
     next_scan: float = 0
     result: dict = field(default_factory=dict)
+    retry_failures: int = 0
+    retry_reason: str = ""
+    scan_after: str | None = None
 
     @property
     def deadline(self):
@@ -59,7 +65,19 @@ class Policy:
         self.unmatched_since = None
         self.snapshot_running = False
         self.next_scan = 0
+        self.retry_failures = 0
+        self.retry_reason = ""
         self.status = status
+
+    def failed_scan(self, reason, now):
+        self.retry_failures = min(self.retry_failures + 1, 5)
+        self.retry_reason = str(reason) or "未能压缩"
+        self.next_scan = now + min(RETRY_MAX_SECONDS, RETRY_MIN_SECONDS * (2 ** (self.retry_failures - 1)))
+        self.status = self.retry_status(now)
+
+    def retry_status(self, now):
+        minutes = max(1, int((self.next_scan - now + 59) // 60))
+        return f"压缩未完成：{self.retry_reason}。约 {minutes} 分钟后重试。"
 
 
 class Policies:
@@ -75,6 +93,9 @@ class Policies:
             if create:
                 db.execute("CREATE TABLE IF NOT EXISTS policies(key TEXT PRIMARY KEY, data TEXT NOT NULL)")
                 db.execute("CREATE TABLE IF NOT EXISTS observation(id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
+                db.execute("""CREATE TABLE IF NOT EXISTS no_gain(
+                    key TEXT, path TEXT, signature TEXT, algorithm TEXT, retry_at REAL,
+                    PRIMARY KEY(key,path))""")
             yield db
 
     def all(self):
@@ -109,6 +130,7 @@ class Policies:
             else:
                 rows.pop(key, None)
                 db.execute("DELETE FROM policies WHERE key=?", (key,))
+                db.execute("DELETE FROM no_gain WHERE key=?", (key,))
             enabled = any(row.enabled for row in rows.values())
             if not enabled:
                 db.execute("DELETE FROM observation")
@@ -124,6 +146,23 @@ class Policies:
         with self.connect() as db:
             row = db.execute("SELECT data FROM observation WHERE id=1").fetchone()
         return json.loads(row[0]) if row else None
+
+    def cooldowns(self, policy, now):
+        with self.connect(create=True) as db:
+            return {path: (tuple(json.loads(signature)), algorithm) for path, signature, algorithm in db.execute(
+                "SELECT path,signature,algorithm FROM no_gain WHERE key=? AND retry_at>?",
+                (path_key(policy.root), now))}
+
+    def record_cooldowns(self, policy, entries, now):
+        key = path_key(policy.root)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT data FROM policies WHERE key=?", (key,)).fetchone()
+            if row and json.loads(row[0])["revision"] == policy.revision:
+                db.execute("DELETE FROM no_gain WHERE key=? AND retry_at<=?", (key, now))
+                db.executemany("INSERT OR REPLACE INTO no_gain VALUES (?,?,?,?,?)",
+                               ((key, path, json.dumps(signature), algorithm, now + NO_GAIN_COOLDOWN)
+                                for path, (signature, algorithm) in entries.items()))
 
     def save_progress(self, policies, checkpoint=...):
         # A pause/remove/resume from any GUI takes precedence over in-flight work.
@@ -307,23 +346,45 @@ def execute_due(store, policy, api, audit, marker, verify_idle, now):
         return
     journal_dir = store.home / "cold-compression"
     try:
-        preview = plan(Path(policy.root), api, cancel=gate)
+        cooldowns = store.cooldowns(policy, now)
+
+        def cooling(relative, signature, algorithm):
+            return cooldowns.get(relative) == (signature, algorithm)
+
+        preview = plan(Path(policy.root), api, cancel=gate, after=policy.scan_after, cooling=cooling)
+        details = BatchDetails()
         if preview.entries:
             done, skipped, saved, reason = apply(
                 preview, api, journal_dir, algorithm="AUTO", cancel=gate,
-                verify_step=gate, retry_uncompressed=True)
+                verify_step=gate, retry_uncompressed=True, details=details)
         else:
             done, skipped, saved, reason = 0, 0, 0, ""
-        policy.status = gate.reason or reason or ("本轮压缩完成" if done else "暂时没有可压缩项目")
+        store.record_cooldowns(policy, details.no_gain, now)
+        policy.status = (gate.reason or reason or ("本轮压缩完成" if done else
+                         "本批状态未改变，等待后续批次" if preview.next_cursor else "暂时没有可压缩项目"))
         if preview.entries or not policy.result:
+            allocation = f"{details.unknown_allocation} 项占用读数未知" if details.unknown_allocation else ""
             policy.result = dict(time=now, changed=done, skipped=skipped + preview.skipped,
-                                 saved=saved, message=reason, reasons=preview.skip_reasons)
-        # Finish subsequent batches independently. An empty or complete scan
-        # needs no further I/O until the next daily check.
-        policy.next_scan = now + (60 if len(preview.entries) == MAX_FILES or reason else DAY)
+                                 saved=saved, allocation_unknown=details.unknown_allocation,
+                                 message="；".join(filter(None, (reason, allocation))), reasons=preview.skip_reasons,
+                                 no_gain=len(details.no_gain), pending=len(preview.entries) - done - skipped)
+        if gate.reason:
+            policy.next_scan = now + 60
+        elif reason:
+            policy.failed_scan(reason, now)
+        else:
+            # Full batches can continue promptly; successful/empty scans
+            # end the failure streak. Ordinary daily maintenance is unchanged.
+            policy.retry_failures = 0
+            policy.retry_reason = ""
+            policy.scan_after = preview.next_cursor
+            policy.next_scan = now + (60 if policy.scan_after is not None else DAY)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        policy.status = gate.reason or str(error)
-        policy.next_scan = now + 60
+        if gate.reason:
+            policy.status = gate.reason
+            policy.next_scan = now + 60
+        else:
+            policy.failed_scan(str(error), now)
 
 
 def tick(store, *, api=None, audit=None, verify_idle=idle_and_power, clock=time.time):
@@ -339,9 +400,12 @@ def tick(store, *, api=None, audit=None, verify_idle=idle_and_power, clock=time.
     for policy in policies:
         deadline = policy.deadline
         if deadline is not None and now >= deadline:
-            policy.status = "已到期，等待下次检查"
             if now >= policy.next_scan:
                 execute_due(store, policy, api, audit, marker, verify_idle, now)
+            elif policy.retry_reason:
+                policy.status = policy.retry_status(now)
+            else:
+                policy.status = "已到期，等待下次检查"
     store.save_progress(policies)
 
 

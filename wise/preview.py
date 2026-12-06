@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QSlider, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
 
+from .glass_ui import glass_font_family
 from .batch import _bounded_zip, file_metadata
 
 MAX_TEXT = 256 * 1024
@@ -414,6 +415,10 @@ class Preview(QWidget):
             self.text.setPlainText(value)
             self.stack.setCurrentWidget(self.text)
         elif kind == "html":
+            # Qt's HTML renderer defaults code spans to the system monospace font.
+            family = glass_font_family()
+            self.rich.document().setDefaultStyleSheet(
+                f'code, pre {{ font-family: "{family}"; }}' if family else "")
             self.rich.setHtml(value)
             self.stack.setCurrentWidget(self.rich)
         elif kind == "image":

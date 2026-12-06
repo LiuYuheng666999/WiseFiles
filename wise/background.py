@@ -489,10 +489,14 @@ def _classify_images(db, cache_path, roots, excludes, encoder, cancel, report, p
         prototypes = []
         for label, prompt in SCENES:
             _check(cancel)
+            if not allowed():
+                return
             prototypes.append((label, encoder.query(prompt)))
         tag_prototypes = []
         for label, prompt in TAG_PROMPTS:
             _check(cancel)
+            if not allowed():
+                return
             tag_prototypes.append((label, encoder.query(prompt)))
         rows = first
         while rows:

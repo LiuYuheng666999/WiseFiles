@@ -6,7 +6,6 @@ from html import escape
 import os
 import sqlite3
 from pathlib import Path
-from threading import Event
 
 from PySide6.QtCore import QObject, QRunnable, QRectF, Qt, QStandardPaths, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen
@@ -16,6 +15,12 @@ from PySide6.QtWidgets import (
     QPushButton, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from .background_scope import scan_drive_snapshot, volume_identity
+from .archive_plan import preview as archive_preview
+from .block_archive_ui import BlockArchivePanel
+from .duplicate_export import write_duplicate_report
+from .smart_dedup_ui import SmartDedupPanel
+from .work_pause import WorkPause
 from .disk import ScanCancelled, analyze, find_duplicates, load_history, record_sample, tile_layout
 
 
@@ -37,17 +42,18 @@ def _time(value):
 
 
 class _Signals(QObject):
-    progress = Signal(int)
+    progress = Signal(object)
     finished = Signal(object)
     failure = Signal(str)
+    paused = Signal()
 
 
 class _Worker(QRunnable):
     def __init__(self, func):
         super().__init__()
         self.func = func
-        self.cancel = Event()
         self.signals = _Signals()
+        self.cancel = WorkPause(self.signals.paused.emit)
 
     def run(self):
         try:
@@ -55,7 +61,7 @@ class _Worker(QRunnable):
         except ScanCancelled as exc:
             self.signals.failure.emit(str(exc))
         except Exception as exc:
-            self.signals.failure.emit(f"扫描失败：{exc}")
+            self.signals.failure.emit(f"操作失败：{exc}")
         else:
             self.signals.finished.emit(result)
 
@@ -72,6 +78,8 @@ class _Treemap(QWidget):
 
     def set_entries(self, entries):
         self.entries = entries
+        self.rectangles = []
+        self.setToolTip("")
         self.update()
 
     def paintEvent(self, event):
@@ -165,8 +173,12 @@ class DiskPanel(QWidget):
         self.hash_cache = self.history_path.with_name("duplicate-hashes.sqlite3")
         self.worker = None
         self.receiver = None
+        self.closing = False
+        self.pausable = False
         self.report = None
         self.duplicate_report = None
+        self.selected_drives = {}
+        self.space_results = []
         self.volume_roots = []
         self.volume_cursor = 0
         self.volume_results = {}
@@ -179,6 +191,9 @@ class DiskPanel(QWidget):
         self.path.setPlaceholderText(r"例如 D:\ 或 \\主机\共享目录")
         choose = QPushButton("选择目录…")
         choose.clicked.connect(self._choose)
+        self.this_pc = QPushButton("此电脑（全选）")
+        self.this_pc.setToolTip("选中当前可访问的本地磁盘和外接存储；不自动扫描。")
+        self.this_pc.clicked.connect(self._select_this_pc)
         self.start = QPushButton("分析空间")
         self.start.clicked.connect(self._scan)
         self.hash = QPushButton("查找完全重复（SHA-256）")
@@ -187,14 +202,14 @@ class DiskPanel(QWidget):
         self.joint.clicked.connect(self._joint_duplicates)
         self.names = QPushButton("查找同名")
         self.names.clicked.connect(lambda: self._duplicates("name"))
-        self.cancel = QPushButton("取消")
-        self.cancel.setEnabled(False)
-        self.cancel.clicked.connect(self.cancel_scan)
+        self.pause = QPushButton("暂停")
+        self.pause.setEnabled(False)
+        self.pause.clicked.connect(self.toggle_pause)
         self.status = QLabel("请选择目录。扫描只读，不会自动清理任何文件。")
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         controls = QHBoxLayout()
-        for w in (self.path, choose, self.start, self.hash, self.joint, self.names, self.cancel):
+        for w in (self.path, choose, self.this_pc, self.start, self.hash, self.joint, self.names, self.pause):
             controls.addWidget(w, 1 if w is self.path else 0)
         self.age = QSpinBox()
         self.age.setRange(1, 36_500)
@@ -206,18 +221,41 @@ class DiskPanel(QWidget):
         self.preferred.setPlaceholderText("可选：优先保留的目录")
         pick_keep = QPushButton("选择…")
         pick_keep.clicked.connect(lambda: self._choose(True))
+        self.min_duplicate_size = QComboBox()
+        self.min_duplicate_size.setAccessibleName("完全查重的最小文件大小")
+        self.min_duplicate_size.setToolTip("只影响手动完全查重；默认不限制大小。不影响照片查重或智能去重。")
+        self.min_duplicate_size.addItem("完全查重：全部大小", 0)
+        for mib in (1, 10, 100):
+            self.min_duplicate_size.addItem(f"完全查重：≥ {mib} MiB", mib * 1024**2)
         options = QHBoxLayout()
-        for w in (QLabel("长期未修改："), self.age, self.keep, self.preferred, pick_keep):
+        for w in (QLabel("长期未修改："), self.age, self.keep, self.preferred, pick_keep, self.min_duplicate_size):
             options.addWidget(w, 1 if w is self.preferred else 0)
+        self.scope_controls = (self.path, choose, self.age, self.keep, self.preferred, pick_keep, self.min_duplicate_size)
         self.tabs = QTabWidget()
         self.overview_tab = QWidget()
         layout = QVBoxLayout(self.overview_tab)
         self.summary = QLabel("尚未分析")
         self.summary.setWordWrap(True)
         self.summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.space_pick = QComboBox()
+        self.space_pick.setAccessibleName("查看各盘空间结果")
+        self.space_pick.currentIndexChanged.connect(self._show_space_drive)
+        self.space_pick.hide()
+        layout.addWidget(self.space_pick)
         layout.addWidget(self.summary)
+        map_nav = QHBoxLayout()
+        self.map_back = QPushButton("返回容量总图")
+        self.map_back.clicked.connect(self._reset_map_focus)
+        self.map_back.hide()
+        self.map_focus = QLabel("双击较大的文件夹可展开容量图。")
+        self.map_focus.setTextFormat(Qt.TextFormat.PlainText)
+        self.map_focus.setWordWrap(True)
+        map_nav.addWidget(self.map_back)
+        map_nav.addWidget(self.map_focus, 1)
+        layout.addLayout(map_nav)
         self.map = _Treemap()
-        self.map.selected.connect(self._reveal)
+        self.map.selected.connect(self._map_tile_open)
+        self.map_focused = False
         layout.addWidget(self.map, 1)
         self.trend = _Trend()
         layout.addWidget(self.trend)
@@ -286,29 +324,144 @@ class DiskPanel(QWidget):
         self.recycle.setEnabled(False)
         self.recycle.setToolTip("不会留下快捷方式，按原路径打开可能失败。校验后还要确认；不会移走每组建议保留项。")
         actions.addWidget(copy)
+        self.export_duplicates = QPushButton("导出当前查重结果…")
+        self.export_duplicates.setToolTip("只导出本页已列出的分组和完整路径；不会读取或修改原文件。")
+        self.export_duplicates.setEnabled(False)
+        self.export_duplicates.clicked.connect(self._export_duplicates)
+        actions.addWidget(self.export_duplicates)
         actions.addWidget(self.recycle)
+        self.archive_plan = QPushButton("跨盘归档计划…")
+        self.archive_plan.setEnabled(False)
+        self.archive_plan.clicked.connect(self._request_archive_plan)
+        actions.addWidget(self.archive_plan)
         actions.addStretch()
         layout.addLayout(actions)
         self.tabs.addTab(self.duplicates_tab, "重复文件")
+        self.archive_tab = QWidget()
+        archive_layout = QVBoxLayout(self.archive_tab)
+        self.archive_summary = QLabel()
+        self.archive_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.archive_summary.setWordWrap(True)
+        self.archive_summary.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        archive_layout.addWidget(self.archive_summary)
+        self.archive_sources = self._table()
+        archive_layout.addWidget(self.archive_sources)
+        self.smart_dedup = SmartDedupPanel(self.history_path.parent, self._run, _size)
+        self.tabs.addTab(self.smart_dedup, "智能去重")
+        self.block_archive = BlockArchivePanel(
+            lambda func, receiver, **opts: self._run(func, receiver, pausable=False, **opts), _size)
+        self.tabs.addTab(self.block_archive, "分块备份")
         layout = QVBoxLayout(self)
         layout.addLayout(controls)
         layout.addLayout(options)
         layout.addWidget(self.status)
         layout.addWidget(self.tabs, 1)
+        self.path.textChanged.connect(self._invalidate_scan_scope)
+        self.min_duplicate_size.currentIndexChanged.connect(self._invalidate_duplicate_scope)
 
     def set_root(self, path):
+        if self.worker is not None or self.closing:
+            return False
+        self.selected_drives = {}
+        self.path.setReadOnly(False)
         self.path.setText(os.fspath(path))
+        return True
+
+    @Slot()
+    def _invalidate_scan_scope(self):
+        had_report = self.report is not None
+        self._invalidate_duplicate_scope()
+        if had_report:
+            self._clear_space_report()
+            self.status.setText("分析范围已更改，请重新分析空间。")
+
+    @Slot()
+    def _invalidate_duplicate_scope(self):
+        if self._clear_duplicate_report():
+            self.dup_summary.setText("扫描范围已更改，请重新查重。")
+            self.status.setText("扫描范围已更改，请重新查重。")
+
+    def _clear_duplicate_report(self):
+        had_result = self.duplicate_report is not None
+        self.duplicate_report = None
+        self.remove_consent.setChecked(False)
+        self.remove_consent.setEnabled(False)
+        self.dup.setRowCount(0)
+        self.archive_sources.setRowCount(0)
+        index = self.tabs.indexOf(self.archive_tab)
+        if index >= 0:
+            self.tabs.removeTab(index)
+        self._update_recycle_enabled()
+        return had_result
+
+    def _select_this_pc(self):
+        if self.worker is not None or self.closing:
+            return
+        found = scan_drive_snapshot()
+        if not found:
+            self.status.setText("未找到可访问的本地盘。也可以手动选择目录。")
+            return
+        # A volume can change while retaining exactly the same drive letter and label.
+        self._invalidate_scan_scope()
+        self.selected_drives = found
+        self.path.setReadOnly(True)
+        self.path.setText("此电脑：" + "、".join(found))
+        self.remove_consent.setChecked(False)
+        self.remove_consent.setEnabled(False)
+        self.status.setText(f"已选 {len(found)} 个盘。选择「分析空间」或「查找完全重复」开始；只读。")
+
+    @staticmethod
+    def _volume_guard(selected):
+        identities = {os.path.normcase(root): guid for root, guid in selected.items()}
+
+        def verify(path):
+            root = Path(path).anchor or os.fspath(path)
+            expected = identities.get(os.path.normcase(root))
+            if expected is None:
+                raise ValueError("扫描范围已变化，请重新选择。")
+            if volume_identity(root) != expected:
+                raise ValueError(f"{root} 已断开或换盘，请重新点击「此电脑（全选）」。")
+        return verify
 
     def cancel_scan(self):
         if self.worker is not None:
             self.worker.cancel.set()
-            self.status.setText("正在取消扫描…")
+            self.pause.setEnabled(False)
+            self.status.setText("正在安全结束当前任务…")
+
+    def shutdown(self):
+        self.closing = True
+        self.volume_timer.stop()
+        if self.worker is not None and not self.worker.cancel.is_set():
+            self.cancel_scan()
+        return self.worker is None
+
+    @Slot()
+    def toggle_pause(self):
+        if self.worker is None or self.closing or not self.pausable:
+            return
+        token = self.worker.cancel
+        wanted = not token.paused
+        if token.set_paused(wanted):
+            self.pause.setText("继续" if wanted else "暂停")
+            self.status.setText("正在暂停，等待当前步骤安全结束…" if wanted else "已继续…")
+
+    @Slot()
+    def _paused(self):
+        if self.worker is not None and self.worker.cancel.paused:
+            self.status.setText("已暂停。点「继续」接着处理；关闭软件会结束本次任务。")
 
     def _choose(self, preferred=False):
+        if self.worker is not None or self.closing:
+            return
         field = self.preferred if preferred else self.path
-        path = QFileDialog.getExistingDirectory(self, "选择目录", field.text() or self.path.text())
-        if path:
-            field.setText(path)
+        fallback = str(Path.home()) if self.selected_drives else self.path.text()
+        path = QFileDialog.getExistingDirectory(self, "选择目录", (field.text() if preferred else "") or fallback)
+        if path and self.worker is None and not self.closing:
+            if preferred:
+                field.setText(path)
+            else:
+                self.set_root(path)
 
     def _table(self):
         table = QTableWidget()
@@ -348,14 +501,17 @@ class DiskPanel(QWidget):
         target = path if os.path.isdir(path) else os.path.dirname(path)
         return QDesktopServices.openUrl(QUrl.fromLocalFile(target))
 
-    def _run(self, func, receiver):
-        if self.worker is not None:
+    def _run(self, func, receiver, *, message="正在扫描…", progress_bytes=False, pausable=True):
+        if self.worker is not None or self.closing:
             return
         self.worker = _Worker(func)
+        self.progress_bytes = progress_bytes
+        self.pausable = pausable
         self._busy(True)
-        self.status.setText("正在扫描…")
+        self.status.setText(message)
         self.worker.signals.progress.connect(self._progress)
         self.worker.signals.failure.connect(self._failed)
+        self.worker.signals.paused.connect(self._paused)
 
         self.receiver = receiver
         self.worker.signals.finished.connect(self._finished)
@@ -366,22 +522,32 @@ class DiskPanel(QWidget):
         receiver = self.receiver
         self.receiver = None
         self._busy(False)
-        if receiver is not None:
-            receiver(result)
+        if receiver is not None and not self.closing:
+            message = receiver(result)
+            if isinstance(message, str):
+                self.status.setText(message)
 
     def _busy(self, value):
-        for w in (self.start, self.hash, self.joint, self.names):
-            w.setEnabled(not value)
-        self.cancel.setEnabled(value)
+        for w in (self.start, self.hash, self.joint, self.names, self.this_pc, *self.scope_controls):
+            w.setEnabled(not value and not self.closing)
+        self.pause.setText("暂停")
+        self.pause.setEnabled(value and self.pausable and not self.closing)
         if not value:
             self.worker = None
             self.volume_job = None
         self._update_recycle_enabled()
+        self.smart_dedup.set_busy(value)
+        self.block_archive.set_busy(value)
 
-    @Slot(int)
+    @Slot(object)
     def _progress(self, count):
-        if self.worker is not None and not self.worker.cancel.is_set():
-            self.status.setText(f"扫描／校验已处理 {count:,} 项…")
+        if self.worker is not None and not self.worker.cancel.is_set() and not self.worker.cancel.paused:
+            if isinstance(count, str):
+                self.status.setText(count)
+            elif self.progress_bytes:
+                self.status.setText(f"已处理 {_size(count)}…")
+            else:
+                self.status.setText(f"扫描／校验已处理 {count:,} 项…")
 
     @Slot(str)
     def _failed(self, text):
@@ -390,12 +556,40 @@ class DiskPanel(QWidget):
             self.volume_results[self.volume_job] = "扫描未完成，可再次扫描"
             self._update_volume_info()
         self._busy(False)
+        if not self.closing and self.tabs.currentWidget() is self.smart_dedup:
+            self.smart_dedup._load()
         self.status.setText(text)
 
     def _scan(self):
+        if self.worker is not None or self.closing:
+            return
         root = self.path.text()
         old_days = self.age.value()
         history_path = self.history_path
+        selected = dict(self.selected_drives)
+        self._clear_space_report()
+        if selected:
+            verify = self._volume_guard(selected)
+
+            def scan_drives(cancel, progress):
+                results = []
+                offset = 0
+                for drive in selected:
+                    verify(drive)
+                    report = analyze(drive, cancel=cancel, old_days=old_days,
+                                     progress=lambda n: progress(offset + n), before_directory=verify)
+                    verify(drive)
+                    offset += report.file_count + report.directory_count
+                    results.append((report, [], ""))
+                if cancel.checkpoint():
+                    raise ScanCancelled("扫描已取消")
+                # An earlier drive may have disconnected while later drives ran.
+                for drive in selected:
+                    verify(drive)
+                return results
+
+            self._run(scan_drives, self._show_space_batch)
+            return
         if not root:
             self._failed("请输入根目录。")
             return
@@ -413,7 +607,35 @@ class DiskPanel(QWidget):
 
         self._run(run, self._show_report)
 
-    def _show_report(self, result):
+    def _clear_space_report(self):
+        self.report = None
+        self.space_results = []
+        self.space_pick.clear()
+        self.space_pick.hide()
+        self.summary.setText("暂无本次分析结果")
+        self._reset_map_focus()
+        self.trend.set_rows([])
+        self.trend.hide()
+        self.detail.setRowCount(0)
+
+    def _show_space_batch(self, results):
+        self.space_results = results
+        self.space_pick.blockSignals(True)
+        self.space_pick.clear()
+        self.space_pick.addItems([r.root for r, _, _ in results])
+        self.space_pick.blockSignals(False)
+        self.space_pick.show()
+        self._show_space_drive(0)
+        self.status.setText(f"已分析 {len(results)} 个盘。下拉切换各盘的容量结果。")
+
+    def _show_space_drive(self, index):
+        if 0 <= index < len(self.space_results):
+            self._show_report(self.space_results[index], batch=True)
+
+    def _show_report(self, result, *, batch=False):
+        if not batch:
+            self.space_results = []
+            self.space_pick.hide()
         self.report, history, warning = result
         r = self.report
         self.status.setText(f"分析完成；跳过 {r.skipped_count:,} 项{warning}")
@@ -423,10 +645,30 @@ class DiskPanel(QWidget):
             f"逻辑容量 {_size(r.logical_bytes)}  |  硬链接去重后 {_size(r.unique_bytes)}（非物理空间）\n"
             f"空目录 {r.empty_count:,} 个  |  临时文件 {r.temporary_count:,} 个  |  长期未修改 {r.old_count:,} 个"
         )
-        self.map.set_entries(r.treemap)
+        self._reset_map_focus()
+        self.trend.setVisible(not batch)
         self.trend.set_rows(history)
         self._details()
         self.tabs.setCurrentWidget(self.overview_tab)
+
+    def _reset_map_focus(self):
+        self.map_focused = False
+        self.map_back.hide()
+        self.map_focus.setText("双击较大的文件夹可展开容量图。" if self.report and self.report.directory_maps
+                               else "双击地图项目可定位到文件或文件夹。")
+        self.map.set_entries(self.report.treemap if self.report else ())
+
+    def _map_tile_open(self, path):
+        if self.worker is not None or self.closing or self.report is None:
+            return
+        entries = self.report.directory_maps.get(path) if not self.map_focused else None
+        if entries:
+            self.map_focused = True
+            self.map_back.show()
+            self.map_focus.setText(f"容量图：{path}（上方总览和详细排行仍显示原扫描范围）")
+            self.map.set_entries(entries)
+        else:
+            self._reveal(path)
 
     def _details(self, _index=None):
         r = self.report
@@ -447,28 +689,50 @@ class DiskPanel(QWidget):
             self._populate(self.detail, ["路径", "逻辑容量", "修改时间"], rows)
 
     def start_photo_duplicates(self, root, *, exclude=()):
-        if self.worker is not None:
+        if not self.set_root(root):
             return False
-        self.set_root(root)
         self._duplicates("hash", photos_only=True, exclude=exclude)
         return True
 
     def _duplicates(self, mode, *, photos_only=False, exclude=()):
+        if self.worker is not None or self.closing:
+            return
+        self._clear_duplicate_report()
+        self.dup_summary.setText("暂无本次查重结果。")
         root = self.path.text()
         keep = "shortest" if self.keep.currentIndex() else "newest"
         preferred = self.preferred.text() or None
+        min_size = self.min_duplicate_size.currentData() if mode == "hash" and not photos_only else 0
+        selected = dict(self.selected_drives)
+        if selected:
+            verify = self._volume_guard(selected)
+
+            def scan_drives(cancel, progress):
+                for drive in selected:
+                    verify(drive)
+                result = find_duplicates(
+                    None, roots=tuple(selected), mode=mode, keep=keep, preferred=preferred,
+                    cancel=cancel, progress=progress, limit=100, max_group_files=30,
+                    photos_only=photos_only, exclude=exclude, hash_cache=self.hash_cache,
+                    before_directory=verify, min_size=min_size)
+                for drive in selected:
+                    verify(drive)
+                return result
+
+            self._run(scan_drives, self._show_duplicates)
+            return
         if not root:
             self._failed("请输入根目录。")
             return
         self._run(lambda cancel, progress: find_duplicates(
             root, mode=mode, keep=keep, preferred=preferred, cancel=cancel, progress=progress,
             limit=100, max_group_files=30, photos_only=photos_only, exclude=exclude,
-            hash_cache=self.hash_cache), self._show_duplicates)
+            hash_cache=self.hash_cache, min_size=min_size), self._show_duplicates)
 
     def _joint_duplicates(self):
         from PySide6.QtWidgets import QInputDialog
 
-        suggested = self.volume_roots if len(self.volume_roots) >= 2 else [self.path.text()]
+        suggested = list(self.selected_drives) or (self.volume_roots if len(self.volume_roots) >= 2 else [self.path.text()])
         raw, accepted = QInputDialog.getMultiLineText(
             self, "联合查重", "每行填一个目录的绝对路径。可以比较不同盘，只生成报告。",
             "\n".join(suggested))
@@ -478,13 +742,18 @@ class DiskPanel(QWidget):
         if not 2 <= len(roots) <= 8 or not all(Path(path).is_absolute() for path in roots):
             self.status.setText("请选择 2–8 个不同的绝对目录路径。")
             return
+        if self.worker is not None or self.closing:
+            return
+        self._clear_duplicate_report()
+        self.dup_summary.setText("暂无本次查重结果。")
+        min_size = self.min_duplicate_size.currentData()
         self._run(lambda cancel, progress: find_duplicates(
             None, roots=roots, cancel=cancel, progress=progress, limit=100, max_group_files=30,
-            hash_cache=self.hash_cache), self._show_duplicates)
+            hash_cache=self.hash_cache, min_size=min_size), self._show_duplicates)
 
     def _choose_volume_root(self):
         chosen = QFileDialog.getExistingDirectory(self, "选择要后台扫描的目录",
-                                                   self.path.text() or str(Path.home()))
+                                                   str(Path.home()) if self.selected_drives else self.path.text())
         if chosen:
             self.add_volume_root(chosen)
 
@@ -560,12 +829,14 @@ class DiskPanel(QWidget):
     def _show_duplicates(self, report, *, focus=True):
         self.duplicate_report = report
         self.remove_consent.setChecked(False)
-        self.remove_consent.setEnabled(report.mode == "hash" and not (report.volume_only or report.joint) and bool(report.groups))
+        self.remove_consent.setEnabled(report.mode == "hash" and not (report.volume_only or report.joint or self.selected_drives) and bool(report.groups))
         self.status.setText(f"重复扫描完成；跳过 {report.skipped_count:,} 项")
         label = "主内容相同（SHA-256 + 大小）；备用数据流和权限未参与分组；硬链接别名不算独立副本" if report.mode == "hash" else "名称相同并不代表内容相同"
         if report.mode == "hash":
             label += (f"。复用 {report.hash_reused:,} 次哈希，读取内容计算 {report.hash_read:,} 次"
                       "（大文件的抽样与完整哈希分别统计）")
+        if report.min_size:
+            label += f"。只检查大小至少为 {_size(report.min_size)} 的文件"
         problems = "\n" + "\n".join(report.errors[:3]) if report.errors else ""
         self.dup_summary.setText(
             f"{report.root}  |  找到 {report.group_count:,} 组（最多显示 100 组，每组 30 项）\n"
@@ -592,18 +863,85 @@ class DiskPanel(QWidget):
         if selected:
             QApplication.clipboard().setText("\n".join(selected))
 
+    def _export_duplicates(self):
+        report = self.duplicate_report
+        if self.worker is not None or self.closing or report is None or not report.groups:
+            return
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "保存查重结果（含完整路径）", "查重结果.txt", "文本文件 (*.txt)",
+            options=QFileDialog.Option.DontConfirmOverwrite)
+        if not filename or self.worker is not None or self.closing or report is not self.duplicate_report:
+            return
+        def work(cancel, _):
+            try:
+                target = write_duplicate_report(report, filename, cancel=cancel)
+            except FileExistsError:
+                return "未导出：同名文件已存在，请另取文件名。"
+            return f"已导出本页查重结果：{target}"
+
+        self._run(work, lambda status: status, message="正在保存查重结果…", pausable=False)
+
     def _eligible_duplicates(self):
         report = self.duplicate_report
-        if report is None or report.mode != "hash" or report.volume_only or report.joint:
+        if self.selected_drives or report is None or report.mode != "hash" or report.volume_only or report.joint:
             return set()
         return {f.path for group in report.groups for f in group.files if f.path != group.keep}
 
     def _update_recycle_enabled(self):
         if not hasattr(self, "recycle"):
             return
+        report = self.duplicate_report
+        self.export_duplicates.setEnabled(not self.closing and self.worker is None
+                                          and bool(report and report.groups))
         paths = self._selected_duplicates()
         self.recycle.setEnabled(self.worker is None and self.remove_consent.isChecked() and bool(paths)
                                 and set(paths).issubset(self._eligible_duplicates()))
+        self.archive_plan.setEnabled(os.name == "nt" and self.worker is None
+                                     and self._archive_group(paths) is not None)
+
+    def _archive_group(self, paths):
+        report = self.duplicate_report
+        if report is None or report.mode != "hash" or report.volume_only or not 2 <= len(paths) <= 30:
+            return None
+        selected = set(paths)
+        return next((group for group in report.groups
+                     if selected.issubset(file.path for file in group.files if file.identity_known)), None)
+
+    def _request_archive_plan(self):
+        paths = self._selected_duplicates()
+        group = self._archive_group(paths)
+        if self.worker is not None or group is None:
+            return
+        target = QFileDialog.getExistingDirectory(self, "选择用来估算容量的归档目录")
+        if target:
+            self._run(lambda cancel, progress: archive_preview(
+                paths, target, digest=group.key, size=group.files[0].size, cancel=cancel, progress=progress),
+                self._show_archive_plan, message="正在复核原文件与归档卷…")
+
+    def _show_archive_plan(self, plan):
+        checked = "；".join(plan.issues) or "所选文件已通过内容、身份、所有者、组和访问控制列表复核。"
+        target = plan.target_volume or "卷身份未知"
+        logical = _size(plan.logical_savings) if plan.logical_savings is not None else "待通过复核"
+        per_volume = {}
+        for item in plan.candidates:
+            if not item.reason:
+                drive = Path(item.path).anchor
+                per_volume[drive] = per_volume.get(drive, 0) + plan.bytes_per_copy
+        retained = "，".join(f"{drive} 保留 {_size(size)}" for drive, size in per_volume.items())
+        self.archive_summary.setText(
+            f"{checked}\n归档目录 {plan.target} · {target} · 可用 {_size(plan.free_bytes)}\n"
+            f"暂存时目标卷新增约 {_size(plan.bytes_per_copy)}。"
+            f"{'本地备份 ' + retained + '。' if retained else ''}"
+            f"释放本地备份后的逻辑节省 {logical}。\n"
+            "本页只生成计划。真正归档会让所选路径共享同一对象，归档卷离线时这些路径无法打开。"
+            "要自动归档，请在「智能去重」页选择范围和归档位置后开始。")
+        rows = [((item.path, item.volume or "未知", _size(plan.bytes_per_copy),
+                  item.reason or "通过文件复核"), item.path) for item in plan.candidates]
+        self._populate(self.archive_sources, ["原路径", "源卷", "各副本逻辑大小", "复核结果"], rows)
+        if self.tabs.indexOf(self.archive_tab) < 0:
+            self.tabs.addTab(self.archive_tab, "跨盘归档计划")
+        self.tabs.setCurrentWidget(self.archive_tab)
+        return "归档计划已生成"
 
     def _request_recycle(self):
         paths = self._selected_duplicates()

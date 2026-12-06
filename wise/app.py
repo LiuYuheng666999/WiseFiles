@@ -11,9 +11,9 @@ import sys
 from threading import Event
 from time import monotonic
 
-from PySide6.QtCore import QMimeData, QTimer, Qt, QThreadPool, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QKeySequence, QPalette, QShortcut
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget, QFileDialog,
+from PySide6.QtCore import QMimeData, QSettings, QTimer, Qt, QThreadPool, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDockWidget, QFileDialog, QFrame,
     QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QMainWindow, QMenu,
     QMessageBox, QPlainTextEdit, QProgressBar, QSplitter, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
@@ -28,6 +28,8 @@ from . import DISPLAY_NAME, __version__
 from .disk import category_for, duplicate_recycle_verifier, plan_duplicate_recycle
 from .disk_ui import DiskPanel
 from .cold_ui import ColdPanel
+from .glass_ui import (apply_glass_theme, glass_file_icon, glass_icon, install_glass_font,
+                       install_menu_chrome, module_navigation)
 from .index import Index
 from .ops import OperationError, Operations
 from .photos import GemmaEncoder, search_photos
@@ -83,6 +85,7 @@ class Window(QMainWindow):
         self.resize(1460, 900)
         self.setMinimumSize(800, 550)
         self.state = State(home)
+        self.appearance = QSettings(str(self.state.directory / "appearance.ini"), QSettings.Format.IniFormat, self)
         self.ops = Operations(home / "operations.jsonl")
         try:
             self.index = Index(home / "index.sqlite3")
@@ -119,11 +122,20 @@ class Window(QMainWindow):
                 self.watch(root, report=False)
 
     def _build(self):
+        self.setObjectName("glassWindow")
+        self.setContentsMargins(8, 0, 8, 0)
+        workspace = QFrame()
+        workspace.setObjectName("glassWorkspace")
+        workspace_layout = QVBoxLayout(workspace)
+        workspace_layout.setContentsMargins(8, 8, 8, 8)
         self.pages = QTabWidget()
-        self.setCentralWidget(self.pages)
+        workspace_layout.addWidget(self.pages)
+        self.setCentralWidget(workspace)
         self.panes = [BrowserPane(category_rules=self.state.settings["rules"]) for _ in range(2)]
         self.active = self.panes[0]
         self.pair = QSplitter(Qt.Orientation.Horizontal)
+        self.pair.setObjectName("glassFilePanes")
+        self.pair.setHandleWidth(8)
         for p in self.panes:
             self.pair.addWidget(p)
             p.locationChanged.connect(lambda path, p=p: self.visited(p, path))
@@ -162,12 +174,17 @@ class Window(QMainWindow):
         self.pages.addTab(self.people, "人物相册")
         self._build_locations()
         self.preview = Preview()
+        self.preview.setObjectName("glassPreview")
+        self.preview.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.preview.message.setObjectName("glassPreviewMessage")
+        self.preview.message.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.detail.setProperty("glassSupporting", True)
         dock = QDockWidget("文件预览", self)
         dock.setObjectName("previewDock")
         dock.setWidget(self.preview)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
         self.preview_dock = dock
-        self.resizeDocks([dock], [330], Qt.Orientation.Horizontal)
+        self.resizeDocks([self.locations_dock, dock], [190, 280], Qt.Orientation.Horizontal)
         self._build_menus()
         self.pages.currentChanged.connect(lambda _: self.preview.set_path(None))
         self.statusBar().showMessage("就绪 · 本地处理 · 默认不扫描整盘")
@@ -501,21 +518,37 @@ class Window(QMainWindow):
 
     def _build_locations(self):
         pane = QWidget()
+        pane.setObjectName("glassSidebar")
+        pane.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         layout = QVBoxLayout(pane)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(5)
+        layout.addWidget(module_navigation(self.pages, pane))
         self.locations = QListWidget()
+        self.locations.setObjectName("glassLocations")
         self.locations.setAccessibleName("常用、收藏和最近访问")
+        self.locations.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.locations.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.locations.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.locations.verticalScrollBar().setTracking(True)
         self.locations.itemActivated.connect(lambda item: self.navigate(item.data(Qt.ItemDataRole.UserRole))
                                                if item.data(Qt.ItemDataRole.UserRole) else None)
         self.locations.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.locations.customContextMenuRequested.connect(self.location_menu)
-        layout.addWidget(self.locations)
+        layout.addWidget(self.locations, 1)
         button("收藏当前目录", lambda: self.add_favorite(self.active.location()), layout)
         dock = QDockWidget("位置", self)
         dock.setObjectName("locationsDock")
         dock.setWidget(pane)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, dock)
-        self.resizeDocks([dock], [230], Qt.Orientation.Horizontal)
         self.locations_dock = dock
+
+        def update_tab_bar(rail_visible):
+            self.pages.tabBar().setVisible(not rail_visible or dock.isFloating())
+
+        dock.visibilityChanged.connect(update_tab_bar)
+        dock.topLevelChanged.connect(lambda _floating: update_tab_bar(dock.isVisible()))
+        update_tab_bar(not dock.isHidden())
 
     def _build_menus(self):
         files = self.menuBar().addMenu("文件")
@@ -541,9 +574,12 @@ class Window(QMainWindow):
             ("复制路径", "copy_path"), ("打开所在目录", "reveal")):
             act(edit, label, lambda n=name: self.file_action(n))
         act(edit, "撤销上一项可撤销操作…", self.undo, "Ctrl+Shift+Z")
-        act(view, "双栏开关", self.toggle_dual, "Ctrl+Shift+2")
+        self.dual_action = act(view, "双栏开关", self.toggle_dual, "Ctrl+Shift+2")
+        self.dual_action.setCheckable(True)
+        self.dual_action.setChecked(self.state.settings["dual"])
         act(view, "浅色／深色模式", self.toggle_theme)
-        view.addAction(self.preview_dock.toggleViewAction())
+        preview_action = self.preview_dock.toggleViewAction()
+        view.addAction(preview_action)
         view.addAction(self.locations_dock.toggleViewAction())
         act(bulk, "批量重命名／扩展名", lambda: self.file_action("batch_rename"))
         act(bulk, "压缩为 ZIP…", self.zip_selected)
@@ -559,31 +595,15 @@ class Window(QMainWindow):
         verify = act(tools, "复制／移动时校验 SHA-256", self.toggle_verify)
         verify.setCheckable(True)
         verify.setChecked(self.state.settings["verify"])
+        install_menu_chrome(self.menuBar(), DISPLAY_NAME, (
+            (self.dual_action, "dual", "双栏视图"), (preview_action, "preview", "文件预览"),
+        ))
 
     def apply_theme(self):
-        app = QApplication.instance()
-        dark = self.state.settings["dark"]
-        app.setStyle("Fusion")
-        palette = app.style().standardPalette()
-        if dark:
-            colors = {"Window":"#172130","WindowText":"#e5edf7","Base":"#101925","AlternateBase":"#192535",
-                      "Text":"#e5edf7","Button":"#233349","ButtonText":"#e5edf7","Highlight":"#3979cf",
-                      "HighlightedText":"#ffffff","ToolTipBase":"#233349","ToolTipText":"#f0f5fb"}
-            for k,v in colors.items():
-                palette.setColor(getattr(QPalette.ColorRole, k), QColor(v))
-        app.setPalette(palette)
-        app.setStyleSheet("""
-        QMenuBar, QTabBar::tab, QToolBar {padding: 5px;}
-        QTabBar::tab {min-height: 26px; padding-left: 12px; padding-right: 12px;}
-        QPushButton, QToolButton {padding: 5px 9px;}
-        QLineEdit, QComboBox, QSpinBox {padding: 4px; min-height: 21px;}
-        QDockWidget::title {padding: 8px; font-weight: bold;}
-        QHeaderView::section {padding: 5px; }
-        """)
+        apply_glass_theme(self.appearance.value("glass/dark", False, type=bool))
 
     def toggle_theme(self):
-        self.state.settings["dark"] = not self.state.settings["dark"]
-        self.state.save()
+        self.appearance.setValue("glass/dark", not self.appearance.value("glass/dark", False, type=bool))
         self.apply_theme()
 
     def toggle_verify(self):
@@ -593,6 +613,7 @@ class Window(QMainWindow):
     def toggle_dual(self):
         self.state.settings["dual"] = not self.state.settings["dual"]
         self.panes[1].setVisible(self.state.settings["dual"])
+        self.dual_action.setChecked(self.state.settings["dual"])
         if not self.state.settings["dual"]:
             self.active = self.panes[0]
         self.state.save()
@@ -628,22 +649,34 @@ class Window(QMainWindow):
     def refresh_locations(self):
         from PySide6.QtWidgets import QListWidgetItem
         from PySide6.QtCore import QDir
+        scroll = self.locations.verticalScrollBar()
+        previous_offset = scroll.value()
         self.locations.clear()
         specials = [("个人文件夹", str(Path.home())), ("下载", str(Path.home() / "Downloads"))]
         sections = {"常用": specials, "本地磁盘": [(x.absoluteFilePath(), x.absoluteFilePath()) for x in QDir.drives()],
                     "收藏": [(x,x) for x in self.state.settings["favorites"] if isinstance(x,str)],
                     "最近访问": [(x,x) for x in self.state.settings["recent"] if isinstance(x,str)]}
+        drive_icon = glass_icon("drive")
+        download_icon = glass_icon("download")
+        folder_icon = glass_file_icon("folder")
+        heading_font = self.locations.font()
+        heading_font.setBold(True)
         for title, locations in sections.items():
             if not locations:
                 continue
             heading = QListWidgetItem(title)
             heading.setFlags(Qt.ItemFlag.NoItemFlags)
+            heading.setFont(heading_font)
             self.locations.addItem(heading)
             for label, path in locations:
-                item = QListWidgetItem(label)
+                icon = drive_icon if title == "本地磁盘" else download_icon if label == "下载" else folder_icon
+                item = QListWidgetItem(icon, label)
                 item.setData(Qt.ItemDataRole.UserRole, path)
                 item.setToolTip(path)
                 self.locations.addItem(item)
+        if previous_offset:
+            self.locations.doItemsLayout()
+            scroll.setValue(previous_offset)
 
     def location_menu(self, point):
         item = self.locations.itemAt(point)
@@ -1263,6 +1296,12 @@ class Window(QMainWindow):
             w.setPlaceholderText("非负整数" if "size" in key else "YYYY-MM-DD")
             fields[key] = w
             form.addRow(name, w)
+        ignore = QLineEdit(self.extra_filters.get("exclude_folders_input", ""))
+        ignore.setAccessibleName("从搜索结果排除的文件夹名")
+        ignore.setPlaceholderText("如 备份，node_modules；只隐藏搜索结果")
+        ignore.setMaxLength(512)
+        fields["exclude_folders"] = ignore
+        form.addRow("排除文件夹名", ignore)
         cats = CATEGORIES
         category = QComboBox()
         category.addItems(["全部","文档","图片","视频","音频","压缩包","程序","代码","数据库","安装包","临时文件","未知"])
@@ -1511,7 +1550,9 @@ class Window(QMainWindow):
         label = request.label + (" · " + request.notice if request.notice else "")
         self.ai_results.set_rows([],label)
         if request.action in {"disk","duplicates"}:
-            self.disk.set_root(scope)
+            if not self.disk.set_root(scope):
+                self.ai_results.set_rows([], "已有空间任务在运行或暂停；结束后再切换目录。")
+                return
             self.pages.setCurrentWidget(self.disk)
             if request.action == "duplicates":
                 self.disk.start_duplicates() if hasattr(self.disk,"start_duplicates") else self.disk._duplicates("hash")
@@ -1549,6 +1590,10 @@ class Window(QMainWindow):
             QTimer.singleShot(100,self.close)
             return
         self.closing = True
+        if not self.disk.shutdown():
+            event.ignore()
+            QTimer.singleShot(100, self.close)
+            return
         people_ready = self.people.shutdown()
         if not self.background.shutdown() or not people_ready:
             event.ignore()
@@ -1562,8 +1607,6 @@ class Window(QMainWindow):
             watcher.stop(timeout=0.1)
         self.watchers.clear()
         self.disk.stop_volume_scans()
-        if hasattr(self.disk,"cancel_scan"):
-            self.disk.cancel_scan()
         self.photo_encoder.close()
         event.accept()
 
@@ -1579,6 +1622,7 @@ def main(argv=None):
     app.setApplicationName(APP_ID)
     app.setApplicationDisplayName(DISPLAY_NAME)
     app.setOrganizationName("WiseFiles")
+    install_glass_font(app)
     try:
         window = Window(args.home)
     except Exception as exc:

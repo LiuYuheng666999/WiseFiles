@@ -193,3 +193,36 @@ def test_window_checkbox_runs_and_pauses_without_moving_files(tmp_path, monkeypa
     finally:
         window.close()
         app.processEvents()
+
+
+@pytest.mark.parametrize("cutover", [1, len(background.SCENES) + 1])
+def test_battery_transition_pauses_between_photo_model_prompts(tmp_path, cutover):
+    root, db, cache = fixture(tmp_path)
+    Image.new("RGB", (30, 30), "red").save(root / "photo.png")
+    (root / "note.txt").write_text("still classified")
+    prompts = []
+    mains = True
+
+    class UnpluggingEncoder(Encoder):
+        def query(self, prompt):
+            nonlocal mains
+            assert mains, "started another model request while on battery"
+            prompts.append(prompt)
+            if len(prompts) == cutover:
+                mains = False
+            return super().query(prompt)
+
+    model = UnpluggingEncoder()
+    result = background.run_classification(db, cache, [root], (), {}, model,
+                                           cancel=Event(), allow_photos=lambda: mains)
+    assert result.index_complete and result.photo_deferred and result.photos == 0
+    assert counts(db, root, "files") == {"文档": 1, "图片": 1}
+    assert counts(db, root, "photos") == {background.PENDING: 1}
+    assert len(prompts) == cutover and model.encode_calls == 0
+
+    mains = True
+    result = background.run_classification(db, cache, [root], (), {}, model,
+                                           cancel=Event(), changes=(), allow_photos=lambda: mains)
+    assert result.index_complete and not result.photo_deferred and result.photos == 1
+    assert result.files == 0 and model.encode_calls == 1
+    assert counts(db, root, "photos") == {"自然风景": 1}

@@ -1,12 +1,23 @@
 """Validate local, explicitly saved index-search filters."""
 from datetime import datetime
 from pathlib import Path
+import re
 
 MAX_PRESETS = 24
 CATEGORIES = ("", "document", "image", "video", "audio", "archive", "program",
               "code", "database", "installer", "temporary", "unknown")
 _FIELDS = ("min_size", "max_size", "modified_after", "modified_before",
            "created_after", "created_before")
+
+
+def folder_names(value):
+    if not isinstance(value, str) or len(value) > 512:
+        raise ValueError("排除目录名总长不能超过 512 个字符。")
+    names = tuple(dict.fromkeys(x.strip() for x in re.split(r"[,，]", value) if x.strip()))
+    if len(names) > 16 or any(x in (".", "..") or len(x) > 100 or
+            any(c in x for c in '/\\:*?"<>|') or any(ord(c) < 32 for c in x) for x in names):
+        raise ValueError("请输入最多 16 个完整文件夹名，用逗号分隔；不要填路径或通配符。")
+    return names
 
 
 def advanced_filters(inputs, category=""):
@@ -31,6 +42,10 @@ def advanced_filters(inputs, category=""):
         lo, hi = out.get(kind+"_after"), out.get(kind+"_before")
         if lo is not None and hi is not None and lo >= hi:
             raise ValueError("截止日期必须晚于起始日期。")
+    names = folder_names(inputs.get("exclude_folders", ""))
+    if names:
+        out["exclude_folders"] = ", ".join(names)
+        out["exclude_folders_input"] = out["exclude_folders"]
     if category:
         out["kind"] = category
     return out
@@ -54,7 +69,7 @@ def preset(name, *, query="", ext="", directory="", kind=0, sort=0,
     parsed = advanced_filters(inputs or {}, category)
     return dict(name=name.strip(), query=query, ext=ext, directory=directory, kind=kind,
                 sort=sort, descending=descending, recency=recency, category=category,
-                inputs={k: parsed[k+"_input"] for k in _FIELDS if k+"_input" in parsed})
+                inputs={k: parsed[k+"_input"] for k in (*_FIELDS,"exclude_folders") if k+"_input" in parsed})
 
 
 def presets(items):

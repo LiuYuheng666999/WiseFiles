@@ -13,6 +13,8 @@ import threading
 import time
 from typing import Callable, Iterable
 
+from .search_presets import folder_names
+
 _LOG = logging.getLogger(__name__)
 _SYSTEM_NAMES = {"$recycle.bin", "system volume information"}
 _SORT = {"name": "name_key", "size": "size", "mtime": "mtime", "ctime": "ctime",
@@ -504,7 +506,7 @@ class Index:
     def search(self, query="", *, ext=None, min_size=None, max_size=None,
                modified_before=None, modified_after=None, created_before=None,
                created_after=None, directory=None, kind=None, sort="name",
-               descending=False, limit=250, offset=0) -> list[dict]:
+               descending=False, limit=250, offset=0, exclude_folders="") -> list[dict]:
         """Case-insensitive literal filename matching. Multiple terms use AND."""
         sort_col = _SORT.get(sort, "name_key")
         args, clauses = [], []
@@ -540,6 +542,12 @@ class Index:
             else:
                 clauses.append("kind=?")
                 args.append(category)
+        for item in folder_names(exclude_folders):
+            marker = os.sep + _key(item)
+            # Exact whole component. Skip the folder row itself and its
+            # descendants, not a regular file with that basename.
+            clauses.append("instr(path_key,?)=0 AND (is_dir=0 OR substr(path_key,?)<>?)")
+            args.extend((marker+os.sep, -len(marker), marker))
         where = " AND ".join(clauses) if clauses else "1"
         args.extend((min(10000, max(1, int(limit))), max(0, int(offset))))
         direction = "DESC" if descending else "ASC"

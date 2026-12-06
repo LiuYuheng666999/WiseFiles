@@ -208,3 +208,24 @@ class PanelSmokeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+def test_joint_scan_merges_alias_roots_and_parent_child_overlap(tmp_path):
+    import os
+    from wise.disk import find_duplicates
+
+    child = tmp_path / "Subdirectory"
+    child.mkdir()
+    original = child / "a.bin"
+    original.write_bytes(b"physical identity")
+    roots = [child, tmp_path]
+    if os.name == "nt" and child.with_name("subdirectory").exists():
+        roots.insert(0, child.with_name("subdirectory"))
+    assert find_duplicates(None, roots=roots).group_count == 0
+    alias = tmp_path / "alias.bin"
+    os.link(original, alias)
+    copy = tmp_path / "independent.bin"
+    copy.write_bytes(original.read_bytes())
+    [group] = find_duplicates(None, roots=roots).groups
+    assert group.duplicate_count == 2
+    assert group.apparent_extra_bytes == len(original.read_bytes())
+    assert copy.name in {os.path.basename(item.path) for item in group.files}
+

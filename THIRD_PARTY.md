@@ -35,3 +35,4 @@
 - pytest 只用于开发测试。依赖更新后应重跑测试并复核许可证和格式兼容性。
 
 - 可选人物相册使用 OpenCV 无界面运行库以及 OpenCV Zoo YuNet（MIT）与 SFace（Apache-2.0）模型。应用只提供[独立的设置脚本和来源说明](docs/people-and-tags.md)，模型不随软件本体分发。
+- 界面附带 [霞鹜文楷 GB 屏幕阅读版 v1.521](https://github.com/lxgw/LxgwWenKai-Screen/releases/tag/v1.521)，字体文件未修改，SIL Open Font License 1.1，完整许可见 `wise/assets/fonts/LXGWWenKaiScreen-OFL.txt`。

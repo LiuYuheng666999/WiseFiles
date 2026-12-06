@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import time
 
 import pytest
 
@@ -34,6 +35,8 @@ def test_same_size_preserved_mtime_native_change_marker_invalidates(tmp_path):
     initial = disk.find_duplicates(root, hash_cache=cache)
     assert initial.group_count == 1 and initial.hash_read == 2
     last = two.stat()
+    # Let the filesystem clock advance before restoring the original mtime.
+    time.sleep(.05)
     two.write_bytes(b"diff")
     os.utime(two, ns=(last.st_atime_ns, last.st_mtime_ns))
     again = disk.find_duplicates(root, hash_cache=cache)
@@ -72,9 +75,9 @@ def test_corrupt_cache_falls_back_and_recycle_verifies_original_bytes(tmp_path, 
     count = []
     real = disk._read_digest
 
-    def read(*args):
+    def read(*args, **kwargs):
         count.append(1)
-        return real(*args)
+        return real(*args, **kwargs)
 
     monkeypatch.setattr(disk, "_read_digest", read)
     assert disk.verified_recycle_paths(report.groups, [candidate.path]) == [candidate.path]
@@ -83,3 +86,27 @@ def test_corrupt_cache_falls_back_and_recycle_verifies_original_bytes(tmp_path, 
     with pytest.raises(ValueError, match="内容已变更"):
         disk.verified_recycle_paths(report.groups, [candidate.path])
     assert Path(candidate.path).exists()
+
+
+def test_fresh_hash_rejects_same_size_edit_with_original_mtime(tmp_path, monkeypatch):
+    path = tmp_path / "during-scan.bin"
+    path.write_bytes(b"A" * 128)
+    before = path.stat()
+    expected = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+    with path.open("rb") as handle:
+        if disk.change_marker(handle.fileno(), before) is None:
+            pytest.skip("filesystem does not provide a stable change marker")
+    real = disk._read_digest
+
+    def edited_while_hashing(stream, prefix, cancel, **kwargs):
+        old_digest = real(stream, prefix, cancel, **kwargs)
+        # Make the edit observable through the filesystem change timestamp.
+        time.sleep(.05)
+        path.write_bytes(b"B" * 128)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return old_digest
+
+    monkeypatch.setattr(disk, "_read_digest", edited_while_hashing)
+    with pytest.raises(OSError, match="文件已变更"):
+        disk._sha256(path, expected, None)
+    assert path.read_bytes() == b"B" * 128
